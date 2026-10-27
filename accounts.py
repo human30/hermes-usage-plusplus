@@ -96,12 +96,26 @@ def fetch_antigravity_pool() -> dict[str, Any]:
             detail='Claude Sonnet / Opus',
         ))
 
-    # Weekly and Argon quotas from native groups if available
+    # Weekly and Argon quotas from native groups or agy-gw pool groups
+    group_map = {}
+    if isinstance(active_acc.get('groups'), list):
+        for g in active_acc['groups']:
+            if isinstance(g, dict) and 'name' in g and isinstance(g.get('buckets'), list) and g['buckets']:
+                b0 = g['buckets'][0]
+                group_map[g['name']] = dict(
+                    remainingFraction=b0.get('remaining_fraction', b0.get('remainingFraction')),
+                    resetTime=b0.get('reset_time', b0.get('resetTime'))
+                )
     native_quota = active_acc.get('nativeQuota') if isinstance(active_acc, dict) else {}
     native_groups = native_quota.get('groups') if isinstance(native_quota, dict) else {}
     if isinstance(native_groups, dict):
-        # Gemini weekly
-        gw_entry = native_groups.get('gemini-weekly')
+        group_map.update(native_groups)
+
+    if group_map:
+        # Gemini weekly (from gemini-weekly group or fallback to gemini-2.5-pro / flash)
+        gw_entry = group_map.get('gemini-weekly') or group_map.get('gemini-1.5-pro-weekly')
+        if not gw_entry and ('gemini-2.5-pro' in group_map or 'gemini-2.5-flash' in group_map):
+            gw_entry = group_map.get('gemini-2.5-pro') or group_map.get('gemini-2.5-flash')
         gw_rem, gw_reset = _extract_quota(gw_entry)
         if gw_rem is not None:
             gw_pct = round(gw_rem * 100.0, 1)
@@ -114,7 +128,7 @@ def fetch_antigravity_pool() -> dict[str, Any]:
                 detail='Gemini Weekly Bucket',
             ))
         # Claude (3p) weekly
-        cw_entry = native_groups.get('3p-weekly')
+        cw_entry = group_map.get('3p-weekly')
         cw_rem, cw_reset = _extract_quota(cw_entry)
         if cw_rem is not None:
             cw_pct = round(cw_rem * 100.0, 1)
@@ -127,7 +141,7 @@ def fetch_antigravity_pool() -> dict[str, Any]:
                 detail='Claude 3p Weekly Bucket',
             ))
         # Argon weekly
-        argon_entry = native_groups.get('gemini-argon-wtu-weekly')
+        argon_entry = group_map.get('gemini-argon-wtu-weekly')
         if argon_entry is not None:
             ar_rem, ar_reset = _extract_quota(argon_entry)
             if ar_rem is not None:
@@ -172,6 +186,27 @@ def fetch_antigravity_pool() -> dict[str, Any]:
     interval_min = q.get('intervalMinutes')
     if interval_min is not None:
         details.append(safe_text(f'동기화 주기: {interval_min}분 (Jitter 적용) · 60분±30분 (30~90분 간격)'))
+
+    # Local 7-day session usage for Google/antigravity account if state.db exists
+    try:
+        import sqlite3
+        from summary import find_state_db
+        db_path = find_state_db()
+        if db_path and db_path.is_file():
+            with sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=2.0) as conn:
+                cur = conn.cursor()
+                cur.execute('''
+                    SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens)
+                    FROM sessions
+                    WHERE provider in ('antigravity-oauth', 'antigravity-pool', 'google-antigravity')
+                      AND datetime(session_started_at) >= datetime('now', '-7 days')
+                ''')
+                row = cur.fetchone()
+                if row and row[0]:
+                    c_cnt, in_t, out_t = row[0] or 0, row[1] or 0, row[2] or 0
+                    details.append(safe_text(f'로컬 최근 7일 사용: 호출 {c_cnt}회 · 입력 {in_t:,} tokens · 출력 {out_t:,} tokens'))
+    except Exception:
+        pass
 
     last_scan = q.get('lastAttemptAt')
     fetched_epoch = time.time()
