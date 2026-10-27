@@ -189,19 +189,17 @@ def fetch_antigravity_pool() -> dict[str, Any]:
 
     # Local 7-day session usage for Google/antigravity account if state.db exists
     try:
-        import sqlite3
-        from summary import find_state_db
-        db_path = find_state_db()
-        if db_path and db_path.is_file():
-            with sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=2.0) as conn:
-                cur = conn.cursor()
-                cur.execute('''
+        from usage_core import open_readonly
+        from contextlib import closing
+        db_path = Path.home() / '.hermes' / 'state.db'
+        if db_path.is_file():
+            with closing(open_readonly(db_path)) as con:
+                row = con.execute('''
                     SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens)
                     FROM sessions
-                    WHERE provider in ('antigravity-oauth', 'antigravity-pool', 'google-antigravity')
-                      AND datetime(session_started_at) >= datetime('now', '-7 days')
-                ''')
-                row = cur.fetchone()
+                    WHERE billing_provider in ('antigravity-oauth', 'antigravity-pool', 'google-antigravity')
+                      AND started_at >= ?
+                ''', (time.time() - 7 * 86400,)).fetchone()
                 if row and row[0]:
                     c_cnt, in_t, out_t = row[0] or 0, row[1] or 0, row[2] or 0
                     details.append(safe_text(f'로컬 최근 7일 사용: 호출 {c_cnt}회 · 입력 {in_t:,} tokens · 출력 {out_t:,} tokens'))

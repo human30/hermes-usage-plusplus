@@ -22,7 +22,7 @@ class RuntimeTests(unittest.TestCase):
             data=json.loads(result.stdout)
             self.assertEqual(data['status'],'ok')
             self.assertEqual(data['models'],[])
-            self.assertTrue(any('데이터베이스가 아직 없습니다' in w for w in data.get('warnings',[])))
+            self.assertEqual(data['totals']['api_calls'],0)
 
     def test_route_does_not_block_event_loop_when_child_hangs(self):
         self.assertTrue((ROOT/'dashboard'/'plugin_api.py').exists(), 'API entry missing')
