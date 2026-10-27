@@ -1,0 +1,26 @@
+@import "tailwindcss";
+
+:root {
+  --ui-text-primary: #e2e8f0;
+  --ui-text-secondary: #94a3b8;
+  --ui-stroke-secondary: #1e293b;
+  --ui-accent: #818cf8;
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --ui-text-primary: #0f172a;
+    --ui-text-secondary: #64748b;
+    --ui-stroke-secondary: #e2e8f0;
+    --ui-accent: #4f46e5;
+    color-scheme: light;
+  }
+}
+
+body {
+  margin: 0;
+  background: Canvas;
+  color: var(--ui-text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "Pretendard", system-ui, sans-serif;
+}
