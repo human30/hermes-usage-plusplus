@@ -65,10 +65,12 @@ def read_timing(home: Path, cutoff):
         con.execute('PRAGMA query_only=ON')
         deadline = time.monotonic() + 2
         con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
-        rows = con.execute('''SELECT t.provider,t.model,COUNT(*) AS timing_samples,
+        from usage_core import canonical_model
+        con.create_function('canonical_model', 1, canonical_model, deterministic=True)
+        rows = con.execute('''SELECT t.provider,canonical_model(t.model) AS model,COUNT(*) AS timing_samples,
             SUM(t.output_tokens)/SUM(t.duration) AS avg_tps,AVG(t.duration) AS avg_latency_s
             FROM timing t JOIN history.sessions s ON s.id=t.session_id
-            WHERE s.started_at>=? GROUP BY t.provider,t.model''', (cutoff,)).fetchall()
+            WHERE s.started_at>=? GROUP BY t.provider,canonical_model(t.model)''', (cutoff,)).fetchall()
         return {(r['provider'], r['model']): dict(r, timing_scope='provider_model') for r in rows}
 
 

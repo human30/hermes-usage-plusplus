@@ -1,0 +1,13 @@
+[Unit]
+Description=Usage+ daily official price refresh and coverage audit
+Documentation=https://github.com/human30/hermes-usage-plusplus
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+Environment=PYTHONUNBUFFERED=1
+# @PYTHON@ is rendered by scripts/install-schedule.sh; TMPDIR stays user-owned.
+ExecStart=@PYTHON@ @PLUGIN@/pricing_maintenance.py --all-homes --json
+TimeoutStartSec=900

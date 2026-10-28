@@ -35,6 +35,30 @@ class TelemetryTests(unittest.TestCase):
             self.assertIsNone(make_record(dict(payload, usage=None)))
             self.assertNotIn(b'PRIVATE', (home/'cache'/'usage-plus'/'metrics.db').read_bytes())
 
+    def test_timing_merges_gemini_effort_variants_onto_the_model(self):
+        from telemetry import make_record, save_record, read_timing
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            for index, (model, duration, output) in enumerate([
+                    ('gemini-3.8-flash', 2.0, 100),
+                    ('gemini-3.8-flash-high', 4.0, 200),
+                    ('gemini-3.8-flash-low', 6.0, 300)]):
+                save_record(home, make_record(dict(api_request_id=f'r{index}', session_id='s',
+                    model=model, provider='antigravity-oauth', api_duration=duration,
+                    started_at=1000, usage={'output_tokens': output})))
+            con = sqlite3.connect(home / 'state.db')
+            con.execute('CREATE TABLE sessions(id TEXT, started_at REAL, model TEXT)')
+            con.execute("INSERT INTO sessions VALUES('s',1000,'gemini-3.8-flash')")
+            con.commit()
+            con.close()
+            result = read_timing(home, 999)
+            self.assertEqual(list(result), [('antigravity-oauth', 'gemini-3.8-flash')])
+            merged = result[('antigravity-oauth', 'gemini-3.8-flash')]
+            self.assertEqual(merged['timing_samples'], 3)
+            self.assertEqual(merged['avg_tps'], 600 / 12)
+            self.assertEqual(merged['avg_latency_s'], 4)
+
     def test_read_timing_graceful_without_state_db(self):
         from telemetry import make_record, save_record, read_timing
         with tempfile.TemporaryDirectory() as tmp:

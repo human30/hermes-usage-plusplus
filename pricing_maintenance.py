@@ -1,0 +1,187 @@
+"""Daily official price refresh plus a coverage audit for every Hermes home.
+
+Runs without Hermes imports so a system scheduler or a plain interpreter can
+execute it: it refreshes the official price catalog, then proves that every
+(provider, model) this home has actually used resolves to a published tariff.
+A model without a price is a failure, never a silent blank cell.
+
+Exit codes: 0 every observed model priced, 1 at least one model unpriced,
+2 the run itself could not complete.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+MAX_MODELS = 4096
+MAX_REPORT_BYTES = 1024 * 1024
+QUERY_BUDGET_SECONDS = 3
+REPORT_SCHEMA_VERSION = 1
+CACHE_SUBDIR = Path('cache') / 'usage-plus'
+REPORT_NAME = 'coverage.json'
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pricing_catalog  # noqa: E402  (sibling module, stdlib-only)
+
+
+def observed_models(home):
+    """Distinct (provider, model) pairs this home has billed, most used first."""
+    database = Path(home) / 'state.db'
+    if not database.is_file():
+        return []
+    try:
+        con = sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=0.5)
+    except sqlite3.Error:
+        return []
+    try:
+        con.execute('PRAGMA query_only=ON')
+        deadline = time.monotonic() + QUERY_BUDGET_SECONDS
+        con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+        rows = con.execute(
+            'SELECT billing_provider, model FROM session_model_usage '
+            'WHERE model IS NOT NULL AND model != "" '
+            'GROUP BY billing_provider, model '
+            'ORDER BY SUM(COALESCE(api_call_count, 0)) DESC, model LIMIT ?',
+            (MAX_MODELS,)).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+    return [(str(provider or ''), str(model)) for provider, model in rows]
+
+
+def audit(pairs, snapshot):
+    """Coverage for this home: which observed models resolve to a tariff."""
+    missing = []
+    for provider, model in pairs:
+        if snapshot.lookup_price(provider, model) is None:
+            missing.append({'provider': provider, 'model': model})
+    return missing
+
+
+def _write_report(home, report):
+    directory = Path(home) / CACHE_SUBDIR
+    directory.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    payload = json.dumps(report, ensure_ascii=True, allow_nan=False, sort_keys=True)
+    if len(payload.encode('utf-8')) > MAX_REPORT_BYTES:
+        raise ValueError('report_too_large')
+    temporary = None
+    try:
+        fd, temporary = tempfile.mkstemp(prefix='.coverage-', suffix='.tmp', dir=directory)
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, directory / REPORT_NAME)
+        temporary = None
+        handle = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(handle)
+        finally:
+            os.close(handle)
+    finally:
+        if temporary is not None:
+            Path(temporary).unlink(missing_ok=True)
+    return directory / REPORT_NAME
+
+
+def report(home, *, refresh=True):
+    """Refresh (optional) and audit one home. Returns the persisted report."""
+    home = Path(home).resolve()
+    if refresh:
+        pricing_catalog.refresh_prices(home)
+    status = pricing_catalog.status(home)
+    snapshot = pricing_catalog.PriceSnapshot(home)
+    pairs = observed_models(home)
+    missing = audit(pairs, snapshot)
+    result = {
+        'schema_version': REPORT_SCHEMA_VERSION,
+        'home': str(home),
+        'checked_at': time.time(),
+        'refreshed': bool(refresh),
+        'updated_at': status.get('updated_at'),
+        'stale': bool(status.get('stale')),
+        'price_count': int(status.get('price_count') or 0),
+        'sources': {name: {'status': info.get('status'), 'stale': bool(info.get('stale')),
+                           'count': int(info.get('count') or 0),
+                           'error': info.get('error')}
+                    for name, info in (status.get('sources') or {}).items()},
+        'models': len(pairs),
+        'priced': len(pairs) - len(missing),
+        'missing': missing,
+        'complete': not missing,
+    }
+    result['report_path'] = str(_write_report(home, result))
+    return result
+
+
+def discover_homes():
+    """Default home plus every profile that has this plugin installed."""
+    base = Path(os.environ.get('HERMES_HOME') or (Path.home() / '.hermes'))
+    homes = [base] if (base / 'plugins' / 'usage-plus').is_dir() else []
+    profiles = base / 'profiles'
+    if profiles.is_dir():
+        for entry in sorted(profiles.iterdir()):
+            if entry.is_dir() and (entry / 'plugins' / 'usage-plus').is_dir():
+                homes.append(entry)
+    return homes
+
+
+def run(homes, *, refresh=True):
+    reports, errors, incomplete = [], 0, 0
+    for home in homes:
+        try:
+            item = report(home, refresh=refresh)
+        except Exception as exc:  # noqa: BLE001 - one bad home must not hide the others
+            errors += 1
+            reports.append({'home': str(home), 'complete': False, 'error': type(exc).__name__})
+            continue
+        incomplete += 0 if item['complete'] else 1
+        reports.append(item)
+    if errors == len(homes):
+        return reports, 2
+    return reports, 1 if (errors or incomplete) else 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description='Refresh the official price catalog and audit model price coverage.')
+    parser.add_argument('--home', type=Path, action='append', default=[],
+                        help='Hermes home to refresh and audit (repeatable)')
+    parser.add_argument('--all-homes', action='store_true',
+                        help='default home plus every profile with this plugin installed')
+    parser.add_argument('--no-refresh', action='store_true', help='audit the cached catalog only')
+    parser.add_argument('--json', action='store_true', help='print the full report as JSON')
+    args = parser.parse_args(argv)
+    homes = list(args.home) or (discover_homes() if args.all_homes else [])
+    if not homes:
+        print('no Hermes home with the usage-plus plugin was found', file=sys.stderr)
+        return 2
+    reports, code = run(homes, refresh=not args.no_refresh)
+    if args.json:
+        print(json.dumps(reports, ensure_ascii=True, allow_nan=False, indent=2))
+    else:
+        for item in reports:
+            if 'error' in item:
+                print(f"{item['home']}: audit failed ({item['error']})", file=sys.stderr)
+                continue
+            print(f"{item['home']}: {item['priced']}/{item['models']} models priced, "
+                  f"{len(item['sources'])} sources, stale={item['stale']}")
+            for miss in item['missing']:
+                print(f"  MISSING {miss['provider'] or '(none)'} {miss['model']}", file=sys.stderr)
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,13 @@
+[Unit]
+Description=Daily Usage+ official price refresh and coverage audit
+
+[Timer]
+OnCalendar=*-*-* @AT@:00
+# Catch up after the host was off, then de-synchronize identical hosts.
+Persistent=true
+RandomizedDelaySec=300
+AccuracySec=1min
+Unit=usage-plus-prices.service
+
+[Install]
+WantedBy=timers.target

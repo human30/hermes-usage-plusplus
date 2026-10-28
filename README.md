@@ -63,6 +63,19 @@ hermes plugins doctor usage-plus
 
 웹 Dashboard는 새로고침하면 Usage/Analytics 상단과 Usage+ 탭에서 사용할 수 있습니다. Desktop 메뉴가 안 보이면 Plugins 화면의 **Rescan**을 누른 뒤 위의 두 스위치를 확인하세요. 플러그인 활성화는 앱/gateway 전체 재시작 없이 가능합니다.
 
+## 공식 가격 자동 갱신 (Linux / systemd)
+
+플러그인 디렉터리에서:
+
+```sh
+./scripts/install-schedule.sh            # 기본 06:15, 현재 사용자, --python/--at/--no-enable 지원
+systemctl --user start usage-plus-prices.service
+systemctl --user list-timers usage-plus-prices.timer
+journalctl --user -u usage-plus-prices.service -n 20
+```
+
+`OnCalendar` 매일 1회 + `Persistent=true`(꺼져 있던 동안 놓친 실행 보정) + `RandomizedDelaySec=300`. 실행 사용자 권한만 쓰고 PC를 깨우지 않으며 LLM 호출은 없습니다. 서비스는 `pricing_maintenance.py --all-homes`로 **기본 home과 플러그인이 설치된 모든 profile**을 갱신·검증하고, 각 home에 `cache/usage-plus/coverage.json`(0600)을 남깁니다. 사용 모델 중 단가를 찾지 못한 모델이 하나라도 있으면 종료 코드 1로 실패하므로 `systemctl --user status`/journal에 즉시 드러납니다. 다른 문구가 필요하면 `--home`을 직접 넘기세요. 단위 파일은 `scripts/systemd/` 템플릿에서 렌더링되며, 이 플러그인 소유가 아닌 unit은 덮어쓰지 않습니다.
+
 ## 공식 가격 자동 갱신 (Windows)
 
 플러그인 디렉터리에서:
@@ -85,7 +98,8 @@ Get-ScheduledTaskInfo -TaskName Hermes_UsagePlus_Prices
 - [Meta 공식 pricing](https://dev.meta.ai/docs/pricing-rate-limits) — Muse Spark 1.1/1.2/1.3 Standard, 1.2/1.3 Contributor, Muse Wonder 1.0
 - [DeepSeek 공식 pricing](https://api-docs.deepseek.com/quick_start/pricing/) — Flash/Pro의 PEAK 참고 단가
 - [OpenCode Console 공식 pricing](https://opencode.ai/v2/docs/console/models/) — OpenCode 경로 우선; Go는 Console API 참고액이며 구독 청구액 아님
-- [Hive 공식 pricing](https://thehive.ai/pricing) — Hive 경로의 게시된 활성 단가; 취소선 정가와 구분
+- [Hive 공식 pricing](https://thehive.ai/pricing) — Hive 경로의 게시된 활성 단가; 취소선 정가와 구분. 리브랜딩으로 `deploy.com/pricing`(공식 301)으로 이동했으며, 매 갱신마다 원 도메인의 리다이렉트를 재확인합니다
+- [River 공식 pricing endpoint](https://console.river.ai/api/public/pricing) — River 경로의 게시 단가(공식 pricing 페이지가 그대로 렌더링하는 표); `deepseek-ai/…`, `zai-org/…` 등 계약 ID 그대로
 - [Google Gemini 공식 pricing](https://ai.google.dev/gemini-api/docs/pricing) — Gemini 4 Argon, 3.8/3.6 Flash, 3.5/3.1 Flash-Lite, 3.1 Pro Preview, 3 Flash Preview, 2.5 Pro/Flash/Flash-Lite의 Standard 텍스트 단가
 
 정해진 parser로만 읽습니다. 문서 형식이 바뀌거나 실패하면 source별 마지막 정상 가격과 원래 확인 시각을 유지합니다. 가격이 없으면 **미확인**입니다. 정확한 지원 범위와 단가 조건은 [README-pricing.md](README-pricing.md)를 참고하세요.
@@ -123,6 +137,8 @@ node --test ./tests/ui.test.cjs
 hermes plugins doctor usage-plus
 ```
 
+가격 우선순위: **해당 provider의 공식 카탈로그 단가 → (없으면) 모델 소유자의 공식 API 단가**. 어느 쪽으로도 단가를 확인하지 못한 모델은 화면에서 `미확인`으로 남고, 일일 감사가 그 목록을 실패로 보고합니다. Gemini는 추론 단계별 경로명(`-low`, `-high`, `-xhigh` …)이 같은 모델·같은 단가이므로 제공자별 한 행으로 합쳐 표시하고 원래 이름은 `변형 통합:` 줄에 남깁니다.
+
 Python 테스트는 Hermes Python 환경이 필요합니다. UI 테스트는 기존 Hermes source의 React/ReactDOM/React Query/jsdom을 사용합니다. 소스 경로가 기본 sibling `../../hermes-agent`와 다르면 `$env:HERMES_CORE_DIR`를 지정하세요. 실제 서비스 fixture와 테스트용 합성 fixture를 구분합니다.
 
 ## 비활성화 / 롤백
@@ -130,6 +146,10 @@ Python 테스트는 Hermes Python 환경이 필요합니다. UI 테스트는 기
 ```powershell
 hermes plugins disable usage-plus
 Disable-ScheduledTask -TaskName Hermes_UsagePlus_Prices
+```
+
+```sh
+systemctl --user disable --now usage-plus-prices.timer
 ```
 
 Desktop UI도 Plugins에서 끄세요. 이후 plugin 폴더를 옮겨 보관할 수 있습니다. 원본 대화 DB와 기존 플러그인 설정을 제거하지 않습니다. `cache/usage-plus`는 별도 선택적 로컬 데이터이며 저장소에 포함하지 않습니다.

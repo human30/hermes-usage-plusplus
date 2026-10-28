@@ -37,6 +37,17 @@ def anthropic_page(*, input_cell='$3 / MTok', name='Claude Sonnet 4.5', headers=
             + '</tr></tbody></table>').encode()
 
 
+def river_pair():
+    """River publishes both the dated and undated DeepSeek generation."""
+    return json.dumps({'inference': [
+        {'model': 'deepseek-ai/DeepSeek-V4.1-Flash-1017', 'input': 0.12,
+         'cached_input': 0.0024, 'output': 0.48},
+        {'model': 'deepseek-ai/DeepSeek-V4.1-Flash', 'input': 0.12,
+         'cached_input': 0.0024, 'output': 0.48},
+        {'model': 'zai-org/GLM-5.3-Flash', 'input': 0.12, 'cached_input': 0.024, 'output': 0.4},
+    ], 'training_and_sampling': [], 'full_weight': []}).encode()
+
+
 class CatalogTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -681,6 +692,78 @@ class CatalogTests(unittest.TestCase):
                     'https://inference-api.nousresearch.com/v1/models?token=secret'):
             with self.assertRaises(ValueError):
                 handler.redirect_request(request, None, 302, 'Found', {}, url)
+
+    def test_verified_provider_rebrand_redirect_is_exactly_scoped(self):
+        p = self.module()
+        p._official_url('thehive', 'https://deploy.com/pricing')
+        p._official_url('thehive', p.SOURCES['thehive'])
+        for name, url in [('thehive', 'https://deploy.com/pricing/'),
+                          ('thehive', 'https://deploy.com/pricing?ref=x'),
+                          ('thehive', 'https://deploy.com.evil.invalid/pricing'),
+                          ('thehive', 'https://deploy.com/other'),
+                          ('openai', 'https://deploy.com/pricing')]:
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                p._official_url(name, url)
+        handler = p._OfficialRedirect('thehive')
+        request = p.urllib.request.Request(p.SOURCES['thehive'])
+        handler.redirect_request(request, None, 301, 'Moved', {}, 'https://deploy.com/pricing')
+        with self.assertRaises(ValueError):
+            handler.redirect_request(request, None, 301, 'Moved', {}, 'https://deploy.com/elsewhere')
+
+    def test_river_provider_catalog_wins_before_the_model_owner_reference(self):
+        p = self.module()
+        from test_pricing_extra import deepseek_page
+        p.refresh_prices(self.home, sources={'river': river_pair(), 'deepseek': deepseek_page().encode()})
+        snapshot = p.PriceSnapshot(self.home)
+        for name in ('deepseek-ai/DeepSeek-V4.1-Flash-1017', 'deepseek-ai/DeepSeek-V4.1-Flash'):
+            with self.subTest(name=name):
+                entry = snapshot.lookup_price('river', name)
+                self.assertEqual(entry.pricing_basis, 'route')
+                self.assertEqual(entry.provider, 'river')
+                self.assertEqual(str(entry.input_cost_per_million), '0.12')
+                self.assertEqual(str(entry.output_cost_per_million), '0.48')
+        # The same model through a provider with no published catalog uses the owner API.
+        fallback = snapshot.lookup_price('', 'deepseek-ai/DeepSeek-V4.1-Flash-1017')
+        self.assertEqual(fallback.pricing_basis, 'native_reference')
+        self.assertEqual(fallback.provider, 'deepseek')
+        self.assertNotEqual(str(fallback.input_cost_per_million), '0.12')
+        self.assertIn('model-owner official API equivalent reference', fallback.source)
+
+    def test_transport_and_native_identifiers_match_case_variants_uniquely(self):
+        p = self.module()
+        from test_pricing_extra import deepseek_page
+        p.refresh_prices(self.home, sources={'river': river_pair(), 'deepseek': deepseek_page().encode()})
+        snapshot = p.PriceSnapshot(self.home)
+        # Transport re-cased IDs still reach the provider's own catalog, not the owner fallback.
+        cases = [('river', 'deepseek-ai/deepseek-v4.1-flash-1017', 'route', '0.12'),
+                 ('river', 'DEEPSEEK-AI/DEEPSEEK-V4.1-FLASH-1017', 'route', '0.12'),
+                 ('river', 'deepseek-ai/DeepSeek-V4.1-Flash-1017', 'route', '0.12'),
+                 ('', 'deepseek-ai/DeepSeek-V4.1-Flash-1017', 'native_reference', '2'),
+                 ('', 'deepseek-ai/deepseek-V4.1-flash-1017', 'native_reference', '2')]
+        for provider, name, basis, rate in cases:
+            with self.subTest(name=name):
+                entry = snapshot.lookup_price(provider, name)
+                self.assertIsNotNone(entry)
+                self.assertEqual(entry.pricing_basis, basis)
+                self.assertEqual(str(entry.input_cost_per_million), rate)
+        # An untranslated namespace is not guessed: only published owners resolve.
+        self.assertIsNone(snapshot.lookup_price('', 'DEEPSEEK-AI/DEEPSEEK-V4.1-FLASH-1017'))
+
+    def test_ambiguous_case_variants_stay_unpriced_instead_of_guessed(self):
+        p = self.module()
+        rows = [dict(source_id='zai', provider='zai', model='glm-5.3-flash', source='',
+                     pricing_version='v', checked_at=1, request_cost=None,
+                     tier_threshold_tokens=None, input_cost_per_million='1',
+                     output_cost_per_million='2', cache_read_cost_per_million=None,
+                     cache_write_cost_per_million=None)]
+        rows.append(dict(rows[0], model='GLM-5.3-Flash'))
+        self.assertIsNone(p._lookup_price(rows, 'zai', 'glm-5.3-Flash'))
+        self.assertEqual(str(p._lookup_price(rows, 'zai', 'glm-5.3-flash').input_cost_per_million), '1')
+        # A re-cased duplicate of the native identifier must not be chosen arbitrarily.
+        native = [dict(rows[0], provider='deepseek', model='deepseek-flash',
+                       aliases=['deepseek-v4.1-flash-1017'], model_version='DeepSeek-V4.1-Flash-1017')]
+        native.append(dict(native[0], input_cost_per_million='9'))
+        self.assertIsNone(p._lookup_price(native, '', 'DeepSeek-V4.1-Flash-1017'))
 
     def test_fetch_process_timeout_is_killed_and_all_requests_have_total_budget(self):
         from unittest.mock import patch, MagicMock

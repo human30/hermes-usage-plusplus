@@ -1,10 +1,11 @@
-"""Pure official-HTML price parsers. No network, files, or catalog imports.
+"""Pure official price parsers. No network, files, or catalog imports.
 
 Rates are USD per million tokens; missing prices remain None. Aliases only
 name versions explicitly published by that source, never neighboring models.
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 from datetime import datetime, timezone
@@ -16,7 +17,9 @@ SOURCES = {
     'opencode': 'https://opencode.ai/v2/docs/console/models/',
     'thehive': 'https://thehive.ai/pricing',
     'google': 'https://ai.google.dev/gemini-api/docs/pricing',
+    'river': 'https://console.river.ai/api/public/pricing',
 }
+JSON_SOURCES = frozenset({'river'})
 RATE_FIELDS = ('input_cost_per_million', 'output_cost_per_million',
                'cache_read_cost_per_million', 'cache_write_cost_per_million')
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -30,6 +33,14 @@ HIVE_MODEL_IDS = {
     'DeepSeek-V4.1-Flash-1017': 'deepseek-ai/deepseek-v4.1-flash-1017',
     'Z.AI GLM-5.3-Flash': 'zai-org/glm-5.3-flash',
 }
+HIVE_SECTION = 'Large Language Models'
+HIVE_RATE = re.compile(r'\$([0-9]+(?:\.[0-9]+)?) / 1M (Input|Output|Cache Read) Tokens')
+HIVE_UNITS = {'Input': 'input_cost_per_million',
+              'Output': 'output_cost_per_million',
+              'Cache Read': 'cache_read_cost_per_million'}
+# The page prints "$" with no other currency marker; refuse anything that
+# would make the bare symbol ambiguous.
+FOREIGN_CURRENCY = re.compile(r'[€£¥₹₩]|\b(?:EUR|GBP|JPY|KRW|INR|CNY|CHF|AUD|CAD|HKD|SGD|TWD|BRL)\b')
 ROUTE_ALIASES = {}  # No official evidence of cross-version Hive equivalence.
 
 # Google publishes one section per Gemini model. Only text-first sections with a
@@ -99,10 +110,10 @@ class _Document(HTMLParser):
         self.section_start = 0
         self.table_intros = []
         self.heading = None
-        self.hive_label = None
+        self.section = None
+        self.paragraph_label = None
         self.paragraph = None
         self.paragraphs = []
-        self.hive_labels = set()
         self.nodes = 0
         self.section_h2 = self.section_h3 = None
         self.anchors = []
@@ -117,9 +128,11 @@ class _Document(HTMLParser):
         if self.nodes > 100000 or len(self.stack) >= 256:
             raise ValueError('document_too_complex')
         attrs = dict(attrs)
-        if tag in ('h5', 'h6'):
-            self.hive_label = None
+        if tag in ('h3', 'h4', 'h5', 'h6'):
             self.heading = []
+        if tag == 'h4':
+            # A price row only ever belongs to the nearest model heading.
+            self.paragraph_label = None
         if tag == 'p':
             self.paragraph = []
         if tag in ('h1', 'h2', 'h3'):
@@ -164,13 +177,15 @@ class _Document(HTMLParser):
 
     def handle_endtag(self, tag):
         self.check()
-        if tag in ('h5', 'h6') and self.heading is not None:
-            self.hive_label = _clean(''.join(self.heading)) if tag == 'h6' else None
-            if self.hive_label in HIVE_MODEL_IDS:
-                self.hive_labels.add(self.hive_label)
+        if tag in ('h3', 'h4', 'h5', 'h6') and self.heading is not None:
+            label = _clean(''.join(self.heading))
+            if tag == 'h3':
+                self.section = label
+            elif tag == 'h4':
+                self.paragraph_label = label
             self.heading = None
         if tag == 'p' and self.paragraph is not None:
-            self.paragraphs.append((self.hive_label, _clean(''.join(self.paragraph))))
+            self.paragraphs.append((self.section, self.paragraph_label, _clean(''.join(self.paragraph))))
             self.paragraph = None
         if tag in ('td', 'th'):
             self.cell = None
@@ -310,32 +325,103 @@ def _opencode(document, checked_at):
 
 
 def _hive(document, checked_at):
-    found = {}
-    units = {'Input': 'input_cost_per_million', 'Output': 'output_cost_per_million',
-             'Cache Read': 'cache_read_cost_per_million'}
-    for label, text in document.paragraphs:
+    """Deploy/Hive price rows: one model heading, then its exact token rates.
+
+    Crossed-out promotional rates are dropped by the document reader, an
+    unlabeled or unparsable dollar row aborts, and unmapped display labels are
+    reported instead of being silently discarded.
+    """
+    if FOREIGN_CURRENCY.search(' '.join(document.text)):
+        raise ValueError('unverified_currency')
+    rows, unmapped = {}, set()
+    for section, label, text in document.paragraphs:
         document.check()
-        if label not in HIVE_MODEL_IDS or not ('$' in text or re.search(r'/\s*1[MK]\b', text)):
+        if section != HIVE_SECTION or '$' not in text:
             continue
-        match = re.fullmatch(r'(\$[0-9]+(?:\.[0-9]+)?)\s*/\s*1M (Input|Output|Cache Read) Tokens', text)
+        match = HIVE_RATE.fullmatch(text)
         if not match:
-            raise ValueError('ambiguous_hive_active_price_or_units')
-        identifier, field = HIVE_MODEL_IDS[label], units[match[2]]
-        rate = _price(match[1])
-        if identifier not in found:
+            raise ValueError('unknown_hive_price_condition')
+        if not label:
+            raise ValueError('unlabeled_hive_price')
+        if label not in HIVE_MODEL_IDS:
+            unmapped.add(label)
+            continue
+        identifier, field = HIVE_MODEL_IDS[label], HIVE_UNITS[match[2]]
+        rate = _price('$' + match.group(1))
+        if identifier not in rows:
             row = _row('thehive', identifier, checked_at,
-                'Hive active published USD/1M token reference, not crossed-out list price; '
-                'not billed; promotions may change; tool/media charges excluded')
+                'Deploy (thehive.ai) published USD/1M token reference for this exact model; '
+                'crossed-out promotional rates excluded; not billed; tool/media charges excluded')
             row['model_id_source'] = HIVE_MODEL_ID_SOURCE
             row['display_name'] = label
-            found[identifier] = row
-        if found[identifier][field] not in (None, rate):
+            rows[identifier] = row
+        if rows[identifier][field] not in (None, rate):
             raise ValueError('conflicting_hive_duplicate')
-        found[identifier][field] = rate
-    if (not found or set(found) != {HIVE_MODEL_IDS[label] for label in document.hive_labels}
-            or any(row[f] is None for row in found.values() for f in units.values())):
+        rows[identifier][field] = rate
+    if not rows:
+        raise ValueError('missing_llm_pricing_section')
+    if any(row[f] is None for row in rows.values() for f in HIVE_UNITS.values()):
         raise ValueError('missing_hive_prices')
-    return list(found.values()), {'model_count': len(found), 'skipped_count': 0}
+    return (list(rows.values()),
+            {'model_count': len(rows) + len(unmapped), 'skipped_count': len(unmapped),
+             'unmapped': sorted(unmapped)[:16]})
+
+
+def _usd(value):
+    """Per-1M USD scalar from the provider's own JSON catalog."""
+    if value is None:
+        return None
+    if type(value) not in (int, float, Decimal):
+        raise ValueError('invalid_rate')
+    number = value if isinstance(value, Decimal) else Decimal(str(value))
+    if not number.is_finite() or number < 0 or number > Decimal('1e12'):
+        raise ValueError('invalid_rate')
+    return str(number)
+
+
+def _unique(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError('duplicate_key')
+        obj[key] = value
+    return obj
+
+
+def _river(payload, checked_at):
+    """River's public console pricing endpoint: exact model IDs and USD/1M rates.
+
+    The endpoint is the same table River's pricing page renders at load time, so
+    IDs match transport IDs verbatim (no alias rewriting).
+    """
+    try:
+        document = json.loads(payload.decode('utf-8'), object_pairs_hook=_unique, parse_float=Decimal)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ValueError('invalid_catalog')
+    if not isinstance(document, dict) or set(document) - {'inference', 'training_and_sampling', 'full_weight'}:
+        raise ValueError('changed_river_schema')
+    inference = document.get('inference')
+    if not isinstance(inference, list) or not 0 < len(inference) <= 4096:
+        raise ValueError('invalid_catalog')
+    rows, seen = [], set()
+    for item in inference:
+        if not isinstance(item, dict) or set(item) != {'model', 'cached_input', 'input', 'output'}:
+            raise ValueError('changed_river_row')
+        model = item['model']
+        if (not isinstance(model, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_./:~+\-]{0,255}', model)
+                or model in seen):
+            raise ValueError('invalid_model_id')
+        seen.add(model)
+        row = _row('river', model, checked_at,
+            'River public console pricing table USD/1M token reference for this exact model; '
+            'inference sampling only; training, checkpoint storage and on-prem excluded; not billed')
+        row['input_cost_per_million'] = _usd(item['input'])
+        row['cache_read_cost_per_million'] = _usd(item['cached_input'])
+        row['output_cost_per_million'] = _usd(item['output'])
+        if row['input_cost_per_million'] is None or row['output_cost_per_million'] is None:
+            raise ValueError('missing_text_rates')
+        rows.append(row)
+    return rows, {'model_count': len(inference), 'skipped_count': 0}
 
 
 GOOGLE_RATE_FIELDS = {'input': 'input_cost_per_million', 'output': 'output_cost_per_million',
@@ -478,6 +564,8 @@ def parse(name, payload, checked_at, deadline=None):
         payload = payload.encode('utf-8')
     if len(payload) > MAX_RESPONSE_BYTES:
         raise ValueError('response_too_large')
+    if name in JSON_SOURCES:
+        return _river(payload, checked_at)
     document = _Document(min(deadline, time.monotonic() + 5) if deadline is not None else time.monotonic() + 5)
     document.check()
     text = payload.decode('utf-8')

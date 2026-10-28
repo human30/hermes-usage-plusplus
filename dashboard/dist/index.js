@@ -9,6 +9,8 @@ const numberFormat = new Intl.NumberFormat('ko-KR', { maximumFractionDigits: 2 }
 const moneyFormat = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 });
 const number = v => finite(v) ? numberFormat.format(v) : '미확인';
 const money = v => finite(v) ? `$${moneyFormat.format(v)}` : '미확인';
+const priceBasis = b => ({ route: '제공자 공식 카탈로그', provider_reference: '제공자 API 참조',
+  native_reference: '모델 공식 API' })[b] || '단가 미확인';
 const date = v => {
   if (v == null) return '미확인';
   const d = new Date(typeof v === 'number' ? v * 1000 : v);
@@ -121,20 +123,29 @@ function ModelTable({ data }) {
         h('caption', null, '모델별 사용량 (기간 내 누적)'),
         h('thead', null, h('tr', null, ...headers.map(v => h('th', { key: v, scope: 'col' }, v)))),
         h('tbody', null, ...models.map((m, i) => h('tr', { key: `${m.provider}-${m.model}-${i}` },
-          h('th', { scope: 'row' }, String(m.model), h('p', { className: 'usage-plus-muted' }, `${m.provider || '미확인'} · ${m.billing_mode || '결제 방식 미확인'}`)),
+          h('th', { scope: 'row' }, String(m.model), h('p', { className: 'usage-plus-muted' }, `${m.provider || '미확인'} · ${m.billing_mode || '결제 방식 미확인'}`),
+            Array.isArray(m.model_variants) && m.model_variants.length > 1
+              ? h('p', { className: 'usage-plus-muted' }, `변형 통합: ${m.model_variants.join(' · ')}`) : null),
           h('td', null, `API 호출 ${number(m.api_calls)}`, h('p', null, `main ${number(m.main_calls)} / aux ${number(m.aux_calls)}`), h('p', null, `세션 ${number(m.sessions)}`)),
           h('td', null, `입력 (캐시 제외) ${number(m.input_tokens)}`, h('p', null, `출력 ${number(m.output_tokens)}`), h('p', null, `reasoning ${number(m.reasoning_tokens)}`)),
           h('td', null, `캐시 읽기 ${number(m.cache_read_tokens)}`, h('p', null, `캐시 쓰기 ${number(m.cache_write_tokens)}`), h('p', null, `prompt ${number(m.prompt_tokens)}`),
             h('p', null, `적중률 ${finite(m.cache_hit_pct) ? number(m.cache_hit_pct) + '%' : '미보고 / 미확인'} · ${m.cache_status || '상태 미확인'}`)),
-          h('td', null, h('p', null, `실제 청구 ${money(m.actual_cost_usd)}`), h('p', null, `API 환산 ${money(m.api_value_usd)}`), h('p', { className: 'usage-plus-muted' }, `추정 비용 (실제 청구 아님) ${money(m.estimated_cost_usd)}`)),
+          h('td', null, h('p', null, `실제 청구 ${money(m.actual_cost_usd)}`), h('p', null, `API 환산 ${money(m.api_value_usd)}`),
+            h('p', { className: 'usage-plus-muted' }, `추정 비용 (실제 청구 아님) ${money(m.estimated_cost_usd)}`),
+            h('p', { className: 'usage-plus-muted' }, `단가 기준 ${priceBasis(m.pricing_basis)}${m.pricing_provider ? ` · ${m.pricing_provider}/${m.pricing_model}` : ''}`)),
           h('td', null, `평균 ${number(m.avg_tps)} tokens/s`, h('p', null, `평균 요청 시간 ${number(m.avg_latency_s)}초`), h('p', null, `timing 표본 ${number(m.timing_samples)}`))))))),
     !models.length ? h('p', null, '선택한 기간에 표시할 모델이 없습니다.') : null);
 }
-function PricingStatus({ data }) {
+function PricingStatus({ data, models }) {
   if (!data) return null;
+  const unpriced = models.filter(m => !finite(m.api_value_usd));
+  const show = unpriced.slice(0, 8).map(m => `${m.provider || '제공자 미확인'}/${m.model}`).join(', ');
   return h('section', { className: 'usage-plus-section', 'aria-label': '공식 가격 자동 갱신' },
     h('h2', null, '공식 가격 자동 갱신'),
     h('p', null, `일일 갱신 · 저장 가격 ${number(data.price_count)}개 · ${data.stale ? '가격 오래됨 / 미확인' : '가격 최신'}`),
+    h('p', { className: unpriced.length ? 'usage-plus-warning' : 'usage-plus-muted' },
+      unpriced.length ? `가격 미확인 모델 ${number(unpriced.length)}개: ${show}${unpriced.length > 8 ? ` 외 ${number(unpriced.length - 8)}개` : ''}`
+        : `가격 표기 완료 · 이 화면의 모델 ${number(models.length)}개 모두 공식 단가가 있습니다.`),
     ...Object.entries(data.sources || {}).map(([name, info]) => h('p', { key: name, className: info.status !== 'ok' || info.stale ? 'usage-plus-warning' : 'usage-plus-muted' },
       `${name}: ${info.status === 'ok' ? '정상' : '갱신 실패 — 마지막 정상 단가 유지'} · ${number(info.count)}개 · 마지막 정상 확인 ${date(info.checked_at)}${info.stale ? ' · 가격 오래됨' : ''}`)),
     data.notice ? h('p', { className: 'usage-plus-muted' }, String(data.notice)) : null);
@@ -164,7 +175,7 @@ function UsageView({ days, setDays, summary, accounts, refresh }) {
       h('article', { className: 'usage-plus-metric' }, h('h2', null, 'API 호출'), h('strong', null, number(t.api_calls)), h('p', null, `입력 (캐시 제외) ${number(t.input_tokens)} · 출력 ${number(t.output_tokens)}`), h('p', null, `prompt ${number(t.prompt_tokens)} · 캐시 읽기 ${number(t.cache_read_tokens)}`)),
       h('article', { className: 'usage-plus-metric' }, h('h2', null, `API 환산 ${t.priced_models < t.models ? '부분 합계' : '합계'}`), h('strong', null, money(t.api_value_usd)), h('p', null, `가격 적용 ${number(t.priced_models)} / ${number(t.models)} 모델`))) : null,
     h(AccountCards, { data: accounts.data }), h(ModelTable, { data: summary.data }),
-    h(PricingStatus, { data: summary.data?.pricing }),
+    h(PricingStatus, { data: summary.data?.pricing, models: summary.data?.models || [] }),
     h(UsageNotes, { days, summary: summary.data, accounts: accounts.data }));
 }
 

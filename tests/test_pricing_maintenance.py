@@ -1,0 +1,151 @@
+"""Coverage-audit contracts: every observed model must resolve to a tariff."""
+import json
+import os
+import sqlite3
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+
+def write_usage(home, pairs):
+    from contextlib import closing
+    with closing(sqlite3.connect(Path(home) / 'state.db')) as con, con:
+        con.executescript('''
+            CREATE TABLE sessions(id TEXT PRIMARY KEY, started_at REAL);
+            INSERT INTO sessions VALUES ('s', 1000000);
+            CREATE TABLE session_model_usage(session_id TEXT, model TEXT, billing_provider TEXT,
+                billing_mode TEXT, task TEXT, api_call_count INTEGER, input_tokens INTEGER,
+                output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+                reasoning_tokens INTEGER, estimated_cost_usd REAL, actual_cost_usd REAL, cost_status TEXT);
+        ''')
+        con.executemany('INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                        [('s', model, provider, '', '', calls, 10, 5, 0, 0, 0, None, None, 'unknown')
+                         for provider, model, calls in pairs])
+
+
+def write_prices(home):
+    import pricing_catalog
+    payload = json.dumps({'data': [
+        {'id': 'vendor/priced-model', 'pricing': {'prompt': '0.000002', 'completion': '0.000009'}},
+    ]}).encode()
+    pricing_catalog.refresh_prices(home, sources={'nous': payload})
+
+
+class MaintenanceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+
+    def module(self):
+        import pricing_maintenance
+        return pricing_maintenance
+
+    def test_missing_model_is_reported_and_fails_the_run(self):
+        p = self.module()
+        write_usage(self.home, [('nous', 'vendor/priced-model', 3),
+                                ('river', 'vendor/unpublished-model', 1)])
+        write_prices(self.home)
+        result = p.report(self.home, refresh=False)
+        self.assertFalse(result['complete'])
+        self.assertEqual(result['models'], 2)
+        self.assertEqual(result['priced'], 1)
+        self.assertEqual(result['missing'], [{'provider': 'river', 'model': 'vendor/unpublished-model'}])
+        self.assertEqual(result['schema_version'], 1)
+        path = Path(result['report_path'])
+        self.assertEqual(path, (self.home / 'cache' / 'usage-plus' / 'coverage.json').resolve())
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+        stored = json.loads(path.read_text())
+        self.assertEqual(stored['missing'], result['missing'])
+        self.assertFalse(stored['complete'])
+        self.assertEqual(set(stored['sources']), {'nous'})
+
+    def test_complete_catalog_passes_and_needs_no_state_database(self):
+        p = self.module()
+        write_usage(self.home, [('nous', 'vendor/priced-model', 3)])
+        write_prices(self.home)
+        self.assertTrue(p.report(self.home, refresh=False)['complete'])
+        empty = Path(self.tmp.name) / 'empty-home'
+        empty.mkdir()
+        result = p.report(empty, refresh=False)
+        self.assertTrue(result['complete'])
+        self.assertEqual(result['models'], 0)
+        self.assertEqual(result['missing'], [])
+
+    def test_refresh_flag_controls_network_entry_point(self):
+        p = self.module()
+        write_usage(self.home, [('nous', 'vendor/priced-model', 1)])
+        with patch.object(p.pricing_catalog, 'refresh_prices') as refresh:
+            p.report(self.home, refresh=False)
+            refresh.assert_not_called()
+            p.report(self.home, refresh=True)
+            refresh.assert_called_once()
+
+    def test_run_exit_codes_cover_complete_incomplete_and_unrunnable(self):
+        p = self.module()
+        good = Path(self.tmp.name) / 'good'
+        bad = Path(self.tmp.name) / 'bad'
+        for home in (good, bad):
+            home.mkdir()
+        write_usage(good, [('nous', 'vendor/priced-model', 1)])
+        write_prices(good)
+        write_usage(bad, [('nous', 'vendor/missing-model', 1)])
+        write_prices(bad)
+        self.assertEqual(p.run([good], refresh=False)[1], 0)
+        self.assertEqual(p.run([bad], refresh=False)[1], 1)
+        self.assertEqual(p.run([good, bad], refresh=False)[1], 1)
+
+        def explode(home, **kwargs):
+            raise OSError('no database directory')
+        with patch.object(p, 'report', side_effect=explode):
+            reports, code = p.run([good], refresh=False)
+        self.assertEqual(code, 2)
+        self.assertEqual(reports, [{'home': str(good.resolve()), 'complete': False, 'error': 'OSError'}])
+
+    def test_discovery_covers_default_profile_and_every_profile_with_the_plugin(self):
+        p = self.module()
+        base = self.home / 'hermes'
+        for path in (base / 'plugins' / 'usage-plus',
+                     base / 'profiles' / 'alpha' / 'plugins' / 'usage-plus',
+                     base / 'profiles' / 'beta'):
+            path.mkdir(parents=True)
+        with patch.dict(os.environ, {'HERMES_HOME': str(base)}):
+            homes = p.discover_homes()
+        self.assertEqual(homes, [base, base / 'profiles' / 'alpha'])
+        with patch.dict(os.environ, {'HERMES_HOME': str(base / 'nowhere')}):
+            self.assertEqual(p.discover_homes(), [])
+            self.assertEqual(p.main(['--all-homes']), 2)
+
+    def test_main_reports_missing_models_on_stderr_and_returns_one(self):
+        import contextlib
+        import io
+        p = self.module()
+        write_usage(self.home, [('nous', 'vendor/priced-model', 1),
+                                ('nous', 'vendor/missing-model', 1)])
+        write_prices(self.home)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = p.main(['--home', str(self.home), '--no-refresh'])
+        self.assertEqual(code, 1)
+        self.assertIn('MISSING nous vendor/missing-model', err.getvalue())
+        self.assertIn('1/2 models priced', out.getvalue())
+
+    def test_oversized_observation_set_is_bounded(self):
+        p = self.module()
+        self.assertLessEqual(p.MAX_MODELS, 8192)
+        pairs = [('nous', 'vendor/priced-model', 1)] * 3
+        write_usage(self.home, pairs)
+        write_prices(self.home)
+        result = p.report(self.home, refresh=False)
+        self.assertEqual(result['models'], 1, 'GROUP BY keeps one row per provider/model')
+
+
+if __name__ == '__main__':
+    unittest.main()

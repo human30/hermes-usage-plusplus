@@ -1,6 +1,7 @@
 """Bounded, read-only Hermes usage aggregation. No network or credential access."""
 from __future__ import annotations
 
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -8,6 +9,23 @@ from typing import Any
 from pathlib import Path
 
 COUNTERS = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens', 'reasoning_tokens')
+# Gemini exposes one priced model behind reasoning-effort route names
+# (gemini-3.8-flash, -low, -high). They are one model with one official tariff,
+# so they are reported as one row; the raw names stay visible as variants.
+GEMINI_EFFORT = re.compile(r'-(?:minimal|none|low|medium|high|xhigh|max|ultra)$')
+
+
+def canonical_model(model):
+    """Collapse published Gemini reasoning-effort route names onto the model ID."""
+    if not isinstance(model, str) or not model.startswith('gemini-'):
+        return model
+    name = model
+    for _ in range(3):
+        stripped = GEMINI_EFFORT.sub('', name)
+        if stripped == name:
+            break
+        name = stripped
+    return name
 
 
 def open_readonly(path: Path):
@@ -65,7 +83,8 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
     days = max(1, min(365, int(days)))
     cutoff = now - days * 86400
     sums = ','.join(f'SUM(u.{key}) AS {key}' for key in COUNTERS)
-    sql = f'''SELECT u.model, u.billing_provider AS provider, u.billing_mode,
+    sql = f'''SELECT canonical_model(u.model) AS model, u.billing_provider AS provider, u.billing_mode,
+        GROUP_CONCAT(DISTINCT u.model) AS model_variants,
         {sums}, SUM(u.api_call_count) AS api_calls,
         SUM(CASE WHEN u.task='' THEN u.api_call_count ELSE 0 END) AS main_calls,
         SUM(CASE WHEN u.task!='' THEN u.api_call_count ELSE 0 END) AS aux_calls,
@@ -76,7 +95,7 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
              THEN SUM(u.estimated_cost_usd) END AS estimated_cost_usd
         FROM session_model_usage u JOIN sessions s ON s.id=u.session_id
         WHERE s.started_at >= ?
-        GROUP BY u.model,u.billing_provider,u.billing_mode
+        GROUP BY canonical_model(u.model),u.billing_provider,u.billing_mode
         ORDER BY SUM(u.input_tokens+u.cache_read_tokens+u.cache_write_tokens+u.output_tokens) DESC
         LIMIT 1000'''
     db_path = home / 'state.db'
@@ -84,6 +103,7 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
     if db_path.is_file():
         try:
             with closing(open_readonly(db_path)) as con:
+                con.create_function('canonical_model', 1, canonical_model, deterministic=True)
                 models = [dict(row) for row in con.execute(sql, (cutoff,))]
         except sqlite3.OperationalError:
             models = []
@@ -94,6 +114,7 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
     for row in models:
         for key in (*COUNTERS, 'api_calls', 'main_calls', 'aux_calls'):
             row[key] = int(row[key] or 0)
+        row['model_variants'] = sorted({name for name in (row.pop('model_variants', '') or '').split(',') if name})
         row['prompt_tokens'] = row['input_tokens'] + row['cache_read_tokens'] + row['cache_write_tokens']
         observed = row['cache_read_tokens'] > 0 or row['cache_write_tokens'] > 0
         row['cache_status'] = 'observed' if observed else 'unknown'

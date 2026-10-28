@@ -16,7 +16,8 @@ global.window = dom.window;
 global.document = dom.window.document;
 global.IS_REACT_ACT_ENVIRONMENT = true;
 const { act } = React;
-const summary = () => ({ status: 'ok', fetched_at: 1700000000, period_days: 30, period_basis: 'session_started_at', models: [{ model: '<img src=x onerror=alert(1)>', provider: 'fixture', billing_mode: 'subscription', api_calls: 3, main_calls: 2, aux_calls: 1, sessions: 1, input_tokens: 100, output_tokens: 20, cache_read_tokens: 40, cache_write_tokens: 10, prompt_tokens: 150, reasoning_tokens: 5, cache_hit_pct: null, cache_status: 'unreported', actual_cost_usd: 0, estimated_cost_usd: null, api_value_usd: null, pricing_source: null, pricing_version: null, avg_tps: 2, avg_latency_s: 10, timing_samples: 1 }], totals: { api_calls: 3, input_tokens: 100, output_tokens: 20, prompt_tokens: 150, cache_read_tokens: 40, api_value_usd: null, priced_models: 0, models: 1 }, warnings: ['테스트 경고'] });
+const pricing = () => ({ updated_at: 1700000000, price_count: 1006, stale: false, notice: '가격표는 매일 자동 갱신합니다.', sources: { river: { status: 'ok', count: 7, checked_at: 1700000000, stale: false }, openai: { status: 'error', count: 37, checked_at: 1699900000, stale: true, error: 'timeout' } } });
+const summary = (overrides = {}) => ({ status: 'ok', fetched_at: 1700000000, period_days: 30, period_basis: 'session_started_at', models: [{ model: '<img src=x onerror=alert(1)>', provider: 'fixture', billing_mode: 'subscription', api_calls: 3, main_calls: 2, aux_calls: 1, sessions: 1, input_tokens: 100, output_tokens: 20, cache_read_tokens: 40, cache_write_tokens: 10, prompt_tokens: 150, reasoning_tokens: 5, cache_hit_pct: null, cache_status: 'unreported', actual_cost_usd: 0, estimated_cost_usd: null, api_value_usd: null, pricing_source: null, pricing_version: null, pricing_basis: null, pricing_provider: null, pricing_model: null, model_variants: ['<img src=x onerror=alert(1)>'], avg_tps: 2, avg_latency_s: 10, timing_samples: 1 }], totals: { api_calls: 3, input_tokens: 100, output_tokens: 20, prompt_tokens: 150, cache_read_tokens: 40, api_value_usd: null, priced_models: 0, models: 1 }, pricing: pricing(), warnings: ['테스트 경고'], ...overrides });
 const accounts = () => ({ status: 'ok', fetched_at: 1700000000, accounts: [{ provider: 'unsupported-provider', status: 'unsupported', source: null, fetched_at: null, plan: null, windows: [], details: [], reason: '공급자 미지원' }, { provider: 'working-provider', status: 'ok', source: 'provider', fetched_at: 1700000000, plan: 'Pro', windows: [{ label: '5시간', used_percent: 25, remaining_percent: 75, reset_at: '2026-01-01T00:00:00Z', scope: 'account', detail: '공유 한도' }], details: ['제공자 크레딧 잔액: USD 12'], reason: null }], warnings: [] });
 function atom(value) { const subs = new Set(); return { get: () => value, subscribe: cb => (subs.add(cb), () => subs.delete(cb)), set(v) { value = v; subs.forEach(cb => cb()); } }; }
 function loadDesktop(fetcher) {
@@ -65,6 +66,9 @@ test('dashboard adds its own page and analytics section, polls safely, and rende
     const unsupported = [...ui.container.querySelectorAll('article')].find(a => a.textContent.includes('unsupported-provider'));
     assert.equal(unsupported, undefined);
     assert.match(text(ui), /캐시 쓰기/); assert.match(text(ui), /timing 표본 1/);
+    assert.match(text(ui), /가격 미확인 모델 1개: fixture\//);
+    assert.match(text(ui), /단가 기준 단가 미확인/);
+    assert.match(text(ui), /저장 가격 1,006개/);
     assert.equal(ui.container.querySelector('img'), null);
     assert.deepEqual([...d.timers.values()].map(t => t.ms).sort((a,b) => a-b), [60000, 300000]);
     await click(ui, '7일'); assert.ok(calls.some(c => c.url.endsWith('days=7')));
@@ -72,6 +76,24 @@ test('dashboard adds its own page and analytics section, polls safely, and rende
     const before = calls.length; await click(ui, '새로고침'); assert.equal(calls.length, before + 2);
   } finally { await ui.close(); }
   assert.equal(d.timers.size, 0);
+});
+
+test('pricing section states full coverage, merged variants and the tariff basis', async () => {
+  const base = summary();
+  const row = { ...base.models[0], model: 'gemini-3.8-flash', api_value_usd: 1.5, pricing_basis: 'route',
+    pricing_provider: 'river', pricing_model: 'gemini-3.8-flash',
+    model_variants: ['gemini-3.8-flash', 'gemini-3.8-flash-high', 'gemini-3.8-flash-low'] };
+  const d = loadDashboard(async url => url.includes('/summary')
+    ? summary({ models: [row], totals: { ...base.totals, api_value_usd: 1.5, priced_models: 1 } })
+    : accounts());
+  const ui = await mount(d.Page);
+  try {
+    assert.match(text(ui), /가격 표기 완료 · 이 화면의 모델 1개 모두 공식 단가가 있습니다\./);
+    assert.doesNotMatch(text(ui), /가격 미확인 모델/);
+    assert.match(text(ui), /단가 기준 제공자 공식 카탈로그 · river\/gemini-3\.8-flash/);
+    assert.match(text(ui), /변형 통합: gemini-3\.8-flash · gemini-3\.8-flash-high · gemini-3\.8-flash-low/);
+    assert.match(text(ui), /openai: 갱신 실패 — 마지막 정상 단가 유지/);
+  } finally { await ui.close(); }
 });
 
 test('dashboard retains global errors but hides failed account cards', async () => {
@@ -148,7 +170,8 @@ test('both surfaces preserve known zero versus unknown money and label partial A
     try {
       const cells = [...ui.container.querySelectorAll('td')].map(c => c.textContent);
       const moneyCell = cells.find(c => c.includes('실제 청구'));
-      assert.match(moneyCell, /^실제 청구 미확인API 환산 \$0\.00추정 비용 \(실제 청구 아님\) \$0\.00$/);
+      assert.match(moneyCell, /^실제 청구 미확인API 환산 \$0\.00추정 비용 \(실제 청구 아님\) \$0\.00단가 기준 단가 미확인$/);
+      assert.match(moneyCell, /단가 기준/, 'every row states which catalog priced it');
       assert.match(text(ui), /API 환산 부분 합계/); assert.match(text(ui), /가격 적용 1 \/ 2/);
       assert.match(text(ui), /적중률 0%/); assert.match(text(ui), /잔여 미확인/);
       assert.doesNotMatch(text(ui), /fixture-snapshot|test-v1/);

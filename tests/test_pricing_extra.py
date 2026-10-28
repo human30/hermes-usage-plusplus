@@ -1,5 +1,6 @@
 """Offline parser contracts; fixture prices are synthetic, not snapshots."""
 import importlib.util
+import json
 import sys
 import time
 import unittest
@@ -35,6 +36,17 @@ def opencode_page(prices=None, endpoints=None):
             ['Paid Display', '$1.23', '$4.56', '$0.001', '-'],
             ['Free Display', 'Free', 'Free', 'Free', '-'],
             ['Paid Display Neighbor', '$99', '$99', '$99', '$99']])
+
+
+def river_json(**overrides):
+    """Shape of River's public console pricing endpoint (synthetic rates)."""
+    payload = {'inference': [
+        {'model': 'deepseek-ai/DeepSeek-V4.1-Flash-1017', 'input': 0.12,
+         'cached_input': 0.0024, 'output': 0.48},
+        {'model': 'zai-org/GLM-5.3-Flash', 'input': 0.12, 'cached_input': 0.024, 'output': 0.4},
+    ], 'training_and_sampling': [], 'full_weight': []}
+    payload.update(overrides)
+    return json.dumps(payload).encode()
 
 
 GOOGLE_PAID = 'Paid Tier, per 1M tokens in USD'
@@ -80,16 +92,18 @@ def google_page(sections=None, *, paid=GOOGLE_PAID):
     return body
 
 
-def hive_page(label='DeepSeek-V4.1-Flash-1017', discounted=True):
-    body = ''
-    for name in (label, 'Z.AI GLM-5.3-Flash'):
-        body += '<div><h6>' + name + '</h6><span>Description</span>'
+def hive_page(label='DeepSeek-V4.1-Flash-1017', discounted=True, labels=None, stray=None):
+    """Deploy/Hive pricing markup: h3 section, h4 model, then per-unit rows."""
+    body = '<h3>Large Language Models</h3>'
+    for name in (labels or (label, 'Z.AI GLM-5.3-Flash')):
+        body += '<div><h4>' + name + '</h4><span>Description</span>'
         for unit, rate in [('Input', '1.25'), ('Output', '4.50'), ('Cache Read', '0.03')]:
             price = ('<span class="line-through">$99</span> ' if discounted else '') + '$' + rate
-            body += '<p class="hidden md:block">' + price + ' / 1M ' + unit + ' Tokens</p>'
-            body += '<p class="block md:hidden">' + price + ' / 1M ' + unit + ' Tokens</p>'
+            body += '<p data-slot="typography">' + price + ' / 1M ' + unit + ' Tokens</p>'
         body += '</div>'
-    return body + '<h6>Neighbor Model</h6><p>$999 / 1M Input Tokens</p>'
+    body += (stray or '')
+    return body + '<h3>Content Safety</h3><h4>Visual Moderation</h4><p>$3.00 / 1000 Requests</p>' \
+        '<h3>Large Language Models</h3><a>nav</a>'
 
 
 class ExtraTests(unittest.TestCase):
@@ -160,13 +174,13 @@ class ExtraTests(unittest.TestCase):
             p.parse('opencode', payload, 1000)
 
 
-    def test_hive_active_prices_duplicate_layout_and_verified_exact_ids(self):
+    def test_hive_section_rows_map_to_verified_exact_ids(self):
         p = self.module()
         for label, identifier in [('DeepSeek-V4.1-Flash-1017', 'deepseek-ai/deepseek-v4.1-flash-1017'),
                                   ('DeepSeek-V4.1-Flash', 'deepseek-ai/deepseek-v4.1-flash')]:
             with self.subTest(label=label):
                 rows, stats = p.parse('thehive', hive_page(label), 1000)
-                self.assertEqual(stats, {'model_count': 2, 'skipped_count': 0})
+                self.assertEqual(stats, {'model_count': 2, 'skipped_count': 0, 'unmapped': []})
                 self.assertEqual([r['model'] for r in rows], [identifier, 'zai-org/glm-5.3-flash'])
                 for row in rows:
                     self.assertEqual([row[f] for f in p.RATE_FIELDS], ['1.25', '4.50', '0.03', None])
@@ -175,6 +189,13 @@ class ExtraTests(unittest.TestCase):
                     self.assertTrue(row['source'].startswith(p.SOURCES['thehive'] + ' | '))
                     self.assertIn('docs.thehive.ai', row['model_id_source'])
                 self.assertNotIn('deepseek-ai/deepseek-v4.1-flash-1017', rows[0].get('aliases', []))
+
+    def test_hive_reports_unmapped_llm_labels_instead_of_dropping_them(self):
+        p = self.module()
+        rows, stats = p.parse('thehive',
+                              hive_page(labels=('DeepSeek-V4.1-Flash-1017', 'DeployVLM')), 1000)
+        self.assertEqual([r['model'] for r in rows], ['deepseek-ai/deepseek-v4.1-flash-1017'])
+        self.assertEqual(stats, {'model_count': 2, 'skipped_count': 1, 'unmapped': ['DeployVLM']})
 
 
     def test_google_standard_text_rates_scheduled_change_and_tiers(self):
@@ -284,19 +305,30 @@ class ExtraTests(unittest.TestCase):
 
     def test_hive_missing_active_prices_cannot_silently_drop_a_model(self):
         p = self.module()
-        payload = hive_page().replace('$1.25', 'Contact sales').replace('$4.50', 'Contact sales').replace('$0.03', 'Contact sales')
-        payload += '<h6>Z.AI GLM-5.3-Flash</h6><p>$1 / 1M Input Tokens</p><p>$2 / 1M Output Tokens</p><p>$3 / 1M Cache Read Tokens</p>'
-        with self.assertRaises(ValueError):
+        payload = hive_page().replace('$1.25', 'Contact sales', 1)
+        with self.assertRaisesRegex(ValueError, 'missing_hive_prices'):
             p.parse('thehive', payload, 1000)
+        only_other_sections = '<h3>Content Safety</h3><h4>Visual Moderation</h4><p>$3.00 / 1000 Requests</p>'
+        with self.assertRaisesRegex(ValueError, 'missing_llm_pricing_section'):
+            p.parse('thehive', only_other_sections, 1000)
 
 
-    def test_hive_duplicate_without_an_active_price_is_ambiguous(self):
+    def test_hive_unlabelled_unknown_conditions_and_currency_fail_closed(self):
         p = self.module()
-        payload = hive_page(discounted=False).replace('$1.25 / 1M Input Tokens', 'Contact sales / 1M Input Tokens', 1)
-        with self.assertRaisesRegex(ValueError, 'ambiguous_hive'):
-            p.parse('thehive', payload, 1000)
+        cases = [
+            ('<h3>Large Language Models</h3><p>$1.00 / 1M Input Tokens</p>', 'unlabeled_hive_price'),
+            (hive_page().replace('$1.25 / 1M Input Tokens', '$1.25 or $0.60 / 1M Input Tokens'),
+             'unknown_hive_price_condition'),
+            (hive_page().replace('1M Input Tokens', '1K Input Tokens'), 'unknown_hive_price_condition'),
+            (hive_page().replace('1M Cache Read Tokens', '1M Cache Write Tokens'), 'unknown_hive_price_condition'),
+            (hive_page(stray='<p>Promotional rate EUR 0.90 available.</p>'), 'unverified_currency'),
+            (hive_page().replace('$1.25', '$1.99', 1) + hive_page(), 'conflicting_hive_duplicate'),
+        ]
+        for payload, error in cases:
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                p.parse('thehive', payload, 1000)
 
-    def test_hive_discount_syntax_and_conflicts_fail_closed(self):
+    def test_hive_struck_promotional_rates_are_never_used(self):
         p = self.module()
         for old_markup in ('<del>$99</del>', '<s>$99</s>',
                            '<span style="text-decoration: line-through">$99</span>',
@@ -305,15 +337,51 @@ class ExtraTests(unittest.TestCase):
             payload = hive_page().replace('<span class="line-through">$99</span>', old_markup)
             rows, _ = p.parse('thehive', payload, 1000)
             self.assertEqual(rows[0]['input_cost_per_million'], '1.25')
-        for payload in [
-            hive_page().replace('class="line-through"', 'class="unknown-price-class"'),
-            hive_page().replace('$1.25', '$1.99', 1),
-            hive_page().replace('1M Input Tokens', '1K Input Tokens'),
-            hive_page().replace('$1.25', '$1.25 or $0.60'),
-            hive_page().replace('1M Cache Read Tokens', '1M Cache Write Tokens'),
-        ]:
-            with self.subTest(payload=payload), self.assertRaises(ValueError):
-                p.parse('thehive', payload, 1000)
+        with self.assertRaisesRegex(ValueError, 'unknown_hive_price_condition'):
+            p.parse('thehive', hive_page().replace('class="line-through"', 'class="unknown-price-class"'), 1000)
+
+
+    def test_river_public_endpoint_keys_exact_ids_and_decimal_rates(self):
+        p = self.module()
+        self.assertIn('river', p.JSON_SOURCES)
+        rows, stats = p.parse('river', river_json(), 1000)
+        self.assertEqual(stats, {'model_count': 2, 'skipped_count': 0})
+        self.assertEqual([r['model'] for r in rows],
+                         ['deepseek-ai/DeepSeek-V4.1-Flash-1017', 'zai-org/GLM-5.3-Flash'])
+        self.assertEqual([rows[0][f] for f in p.RATE_FIELDS], ['0.12', '0.48', '0.0024', None])
+        self.assertEqual([rows[1][f] for f in p.RATE_FIELDS], ['0.12', '0.4', '0.024', None])
+        for row in rows:
+            self.assertEqual(row['provider'], 'river')
+            self.assertEqual(row['source_id'], 'river')
+            self.assertTrue(row['source'].startswith(p.SOURCES['river'] + ' | '))
+            self.assertIn('not billed', row['source'])
+
+    def test_river_missing_cache_rate_stays_unknown_and_never_zero(self):
+        p = self.module()
+        rows, _ = p.parse('river', river_json(inference=[
+            {'model': 'zai-org/GLM-5.3-Flash', 'input': 0, 'cached_input': None, 'output': 1}]), 1000)
+        self.assertEqual(rows[0]['input_cost_per_million'], '0')
+        self.assertIsNone(rows[0]['cache_read_cost_per_million'])
+        self.assertEqual(rows[0]['output_cost_per_million'], '1')
+
+    def test_river_schema_drift_duplicates_and_bad_rates_fail_closed(self):
+        p = self.module()
+        good = {'model': 'zai-org/GLM-5.3-Flash', 'input': 1, 'cached_input': 0.1, 'output': 2}
+        cases = [
+            (b'not json', 'invalid_catalog'),
+            (json.dumps({'inference': []}).encode(), 'invalid_catalog'),
+            (json.dumps({'other': []}).encode(), 'changed_river_schema'),
+            (json.dumps({'inference': [dict(good, unit='per-token')]}).encode(), 'changed_river_row'),
+            (json.dumps({'inference': [good, good]}).encode(), 'invalid_model_id'),
+            (json.dumps({'inference': [dict(good, model='bad model')]}).encode(), 'invalid_model_id'),
+            (json.dumps({'inference': [dict(good, input=-1)]}).encode(), 'invalid_rate'),
+            (json.dumps({'inference': [dict(good, output='2.00')]}).encode(), 'invalid_rate'),
+            (json.dumps({'inference': [dict(good, input=None)]}).encode(), 'missing_text_rates'),
+            (b'{"inference":[{"model":"a","input":1,"input":2,"cached_input":0,"output":3}]}', 'duplicate_key'),
+        ]
+        for payload, error in cases:
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                p.parse('river', payload, 1000)
 
     def test_deepseek_undated_version_never_gains_a_dated_alias(self):
         p = self.module()

@@ -20,6 +20,7 @@ from types import SimpleNamespace
 # Isolated (-I) fetch subprocesses exclude the script directory from sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pricing_extra import SOURCES as EXTRA_SOURCES, parse as parse_extra
+from pricing_extra import JSON_SOURCES as EXTRA_JSON_SOURCES
 
 SOURCES = {
     'nous': 'https://inference-api.nousresearch.com/v1/models',
@@ -43,6 +44,12 @@ TOTAL_BUDGET_SECONDS = 55
 FETCH_BUDGET_SECONDS = 40
 SOURCE_PROCESS_SECONDS = 12
 ERROR_CODES = {'source_failed', 'schema_error', 'timeout', 'response_too_large', 'transport_error'}
+# Sources served as JSON rather than HTML.
+JSON_SOURCES = {'nous', 'openrouter'} | set(EXTRA_JSON_SOURCES)
+# The provider's own pricing page may 301 to a re-branded canonical location.
+# Only these exact origins are accepted, and the source URL itself stays the
+# provider domain so every refresh re-proves that redirect.
+VERIFIED_REDIRECTS = {'thehive': ('https://deploy.com/pricing',)}
 
 
 class _SourceError(ValueError):
@@ -53,10 +60,15 @@ class _SourceError(ValueError):
 
 def _official_url(name, url):
     parsed = urlsplit(url)
-    if (parsed.scheme != 'https' or parsed.hostname != urlsplit(SOURCES[name]).hostname
-            or parsed.port not in (None, 443) or parsed.username or parsed.password
-            or parsed.query or parsed.fragment):
+    if (parsed.scheme != 'https' or parsed.username or parsed.password
+            or parsed.query or parsed.fragment or parsed.port not in (None, 443)):
         raise ValueError('unofficial_redirect')
+    if parsed.hostname == urlsplit(SOURCES[name]).hostname:
+        return
+    origin = f'https://{parsed.hostname}{parsed.path}'
+    if origin in VERIFIED_REDIRECTS.get(name, ()):
+        return
+    raise ValueError('unofficial_redirect')
 
 
 class _OfficialRedirect(urllib.request.HTTPRedirectHandler):
@@ -74,13 +86,13 @@ class _OfficialRedirect(urllib.request.HTTPRedirectHandler):
 def _fetch_http(name):
     # No auth, cookies, credential files, environment proxies, or custom endpoints.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _OfficialRedirect(name))
+    expected = 'application/json' if name in JSON_SOURCES else 'text/html'
     request = urllib.request.Request(SOURCES[name], headers={
         'User-Agent': 'Mozilla/5.0 HermesUsagePlusPricing/1.0', 'Accept-Encoding': 'identity',
-        'Accept': 'application/json' if name in ('nous', 'openrouter') else 'text/html',
+        'Accept': expected,
     })
     with opener.open(request, timeout=8) as response:
         _official_url(name, response.geturl())
-        expected = 'application/json' if name in ('nous', 'openrouter') else 'text/html'
         if response.headers.get('Content-Type', '').split(';')[0].strip().lower() != expected:
             raise ValueError('unexpected_content_type')
         if response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
@@ -555,10 +567,10 @@ def _parse(name, payload, checked_at, deadline=None):
         raise ValueError('invalid_payload')
     if len(payload) > MAX_RESPONSE_BYTES:
         raise _SourceError('response_too_large')
-    if name in ('nous', 'openrouter'):
-        return _parse_api(name, payload, checked_at)
     if name in EXTRA_SOURCES:
         return parse_extra(name, payload, checked_at, deadline)
+    if name in JSON_SOURCES:
+        return _parse_api(name, payload, checked_at)
     document = _Document(deadline)
     document.feed(payload.decode('utf-8') if isinstance(payload, bytes) else payload)
     document.close()
@@ -657,6 +669,29 @@ def _native_ids(row):
     return identifiers
 
 
+def _native_matches(candidates, name):
+    """Published native identifiers, exact case first, then a unique case-insensitive match.
+
+    Transports re-case published IDs (``deepseek-ai/DeepSeek-V4.1-Flash-1017``
+    for the documented ``deepseek-v4.1-flash-1017``). Only a single surviving
+    candidate is accepted; ambiguity stays unpriced instead of guessed.
+    """
+    exact = [r for r in candidates if name in _native_ids(r)]
+    if exact:
+        return exact
+    folded = name.casefold()
+    return [r for r in candidates
+            if any(folded == identifier.casefold() for identifier in _native_ids(r))]
+
+
+def _route_match(rows, provider, model):
+    exact = next((r for r in rows if r['provider'] == provider and r['model'] == model), None)
+    if exact is not None:
+        return exact
+    folded = [r for r in rows if r['provider'] == provider and r['model'].casefold() == model.casefold()]
+    return folded[0] if len(folded) == 1 else None
+
+
 def _native_reference(rows, model):
     owners = {'openai', 'anthropic', 'google', 'zai', 'stepfun', 'meta', 'deepseek'}
     wrappers = {'opencode', 'opencode-go', 'opencodex', 'google-antigravity',
@@ -676,12 +711,13 @@ def _native_reference(rows, model):
             return None, []
         owners, name = {owner}, rest
     candidates = [r for r in rows if r['provider'] in owners]
-    matches = [r for r in candidates if name in _native_ids(r)]
+    matches = _native_matches(candidates, name)
     if not matches and not sep and model != name:
         # Known transports encode maker/model as maker-model. Match a unique,
         # complete native ID/version; do not trim a dated snapshot or generation.
+        folded = name.casefold()
         matches = [r for r in candidates if any(
-            name == namespace + '-' + identifier
+            folded == (namespace + '-' + identifier).casefold()
             for namespace in ({r['provider']} | {k for k, v in namespaces.items() if v == r['provider']})
             for identifier in _native_ids(r))]
     adjustments = []
@@ -723,14 +759,15 @@ def _lookup_price(rows, provider: str, model: str, *, native_only=False) -> Simp
         provider, route_model = prefix, rest
     reference_route = provider == 'opencode-go'
     provider = {'openai-codex': 'openai', 'opencode-go': 'opencode'}.get(provider, provider)
-    direct = next((r for r in rows if r['provider'] == provider and r['model'] == model), None)
+    direct = _route_match(rows, provider, model)
     if direct is None:
-        direct = next((r for r in rows if r['provider'] == provider and r['model'] == route_model), None)
+        direct = _route_match(rows, provider, route_model)
     if direct is None and requested == 'opencodex' and prefix == 'thehive':
         # OpenCodex transport IDs encode the upstream namespace slash as '-'.
         # Require a unique complete published ID; never trim model/version suffixes.
+        folded = route_model.casefold()
         encoded = [r for r in rows if r['provider'] == 'thehive'
-                   and r['model'].replace('/', '-') == route_model]
+                   and r['model'].replace('/', '-').casefold() == folded]
         if len(encoded) == 1:
             direct = encoded[0]
     adjustments = []

@@ -34,6 +34,45 @@ class SummaryTests(unittest.TestCase):
             self.assertGreater(row['api_value_usd'], 0)
             self.assertEqual(before, (home/'state.db').read_bytes())
 
+    def test_gemini_reasoning_effort_variants_report_one_model(self):
+        from usage_core import build_summary, canonical_model
+        self.assertEqual(canonical_model('gemini-3.8-flash-high'), 'gemini-3.8-flash')
+        self.assertEqual(canonical_model('gemini-3.8-flash-low'), 'gemini-3.8-flash')
+        self.assertEqual(canonical_model('gemini-2.5-flash-lite'), 'gemini-2.5-flash-lite')
+        self.assertEqual(canonical_model('gpt-6.1-sol'), 'gpt-6.1-sol')
+        self.assertEqual(canonical_model(''), '')
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            con = sqlite3.connect(home / 'state.db')
+            con.executescript("""
+                CREATE TABLE sessions(id TEXT PRIMARY KEY, started_at REAL);
+                INSERT INTO sessions VALUES ('s', 1000000);
+                CREATE TABLE session_model_usage(session_id TEXT, model TEXT, billing_provider TEXT,
+                    billing_mode TEXT, task TEXT, api_call_count INTEGER, input_tokens INTEGER,
+                    output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+                    reasoning_tokens INTEGER, estimated_cost_usd REAL, actual_cost_usd REAL, cost_status TEXT);
+                INSERT INTO session_model_usage VALUES ('s','gemini-3.8-flash','antigravity-oauth','','',1,100,10,0,0,0,0,0,'unknown');
+                INSERT INTO session_model_usage VALUES ('s','gemini-3.8-flash-high','antigravity-oauth','','',2,200,20,0,0,0,0,0,'unknown');
+                INSERT INTO session_model_usage VALUES ('s','gemini-3.8-flash-low','antigravity-oauth','','',3,300,30,0,0,0,0,0,'unknown');
+                INSERT INTO session_model_usage VALUES ('s','gemini-3.8-flash-high','google','','',1,1,1,0,0,0,0,0,'unknown');
+            """)
+            con.commit()
+            con.close()
+            before = (home / 'state.db').read_bytes()
+            rows = build_summary(home, now=1000010, price_lookup=lambda p, m: None)['models']
+            self.assertEqual(len(rows), 2, 'one row per provider, not per effort suffix')
+            merged = next(r for r in rows if r['provider'] == 'antigravity-oauth')
+            self.assertEqual(merged['model'], 'gemini-3.8-flash')
+            self.assertEqual(merged['api_calls'], 6)
+            self.assertEqual(merged['input_tokens'], 600)
+            self.assertEqual(merged['output_tokens'], 60)
+            self.assertEqual(merged['model_variants'],
+                             ['gemini-3.8-flash', 'gemini-3.8-flash-high', 'gemini-3.8-flash-low'])
+            other = next(r for r in rows if r['provider'] == 'google')
+            self.assertEqual(other['model'], 'gemini-3.8-flash')
+            self.assertEqual(other['model_variants'], ['gemini-3.8-flash-high'])
+            self.assertEqual(before, (home / 'state.db').read_bytes(), 'merge must stay read-only')
+
     def test_cost_sum_requires_every_corresponding_cost_with_accepted_status(self):
         from usage_core import build_summary
         with tempfile.TemporaryDirectory() as tmp:
