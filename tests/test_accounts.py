@@ -35,18 +35,90 @@ class AccountsTests(unittest.TestCase):
         self.assertNotIn('SECRET', str(out))
         self.assertEqual(out['accounts'][1]['status'], 'unsupported')
 
-    def test_fetch_antigravity_pool(self):
+    def pool_view(self, account) -> dict:
         import accounts
-        res = accounts.fetch_one('antigravity-oauth')
-        self.assertEqual(res['provider'], 'antigravity-oauth')
-        self.assertEqual(res['status'], 'ok')
-        windows = res.get('windows') or []
-        self.assertTrue(len(windows) >= 2, 'should have at least Gemini and Claude windows')
-        labels = [str(w.get('label')) for w in windows if isinstance(w, dict)]
-        self.assertTrue(any('Gemini 5시간 한도' in l for l in labels))
-        self.assertTrue(any('Claude 5시간 한도' in l for l in labels))
-        details = res.get('details') or []
-        self.assertTrue(len(details) >= 1)
+        import json
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            state = home / '.local/state/agy-pool/state.json'
+            state.parent.mkdir(parents=True)
+            state.write_text(json.dumps({'current': 'fixture', 'queue': ['fixture'],
+                                         'accounts': {'fixture': account}}))
+            with patch('pathlib.Path.home', return_value=home):
+                return accounts.fetch_one('antigravity-oauth')
+
+    def test_model_quota_is_not_a_five_hour_or_weekly_bucket(self):
+        quota = {'remainingFraction': 0.23, 'resetTime': '2026-11-01T00:00:00Z'}
+        result = self.pool_view({
+            'apiQuota': {'models': {'gemini-2.5-pro': quota}},
+            'groups': [{'name': 'gemini-2.5-pro', 'buckets': [
+                {'remaining_fraction': 0.23, 'reset_time': quota['resetTime']}]}],
+        })
+        self.assertEqual(result['status'], 'ok')
+        self.assertEqual(len(result['windows']), 1)
+        window = result['windows'][0]
+        self.assertIn('기간 미확인', window['label'])
+        self.assertEqual(window['scope'], 'model')
+        self.assertEqual(window['remaining_percent'], 23)
+        self.assertEqual(window['reset_at'], quota['resetTime'])
+        self.assertTrue(any('5시간' in d and '주간' in d for d in result['details']))
+
+    def test_named_windows_keep_independent_values_and_resets(self):
+        result = self.pool_view({
+            'apiQuota': {'models': {'gemini-2.5-pro': {'remainingFraction': 0.99}}},
+            'groups': [
+                {'name': 'gemini-5h', 'buckets': [{'remaining_fraction': 0.8, 'reset_time': 'short'}]},
+                {'name': 'gemini-weekly', 'buckets': [{'remaining_fraction': 0.2, 'reset_time': 'long'}]},
+                {'name': '3p-5h', 'buckets': [{'remainingFraction': 0.7, 'resetTime': 'claude-short'}]},
+            ],
+            'nativeQuota': {'groups': {
+                '3p-weekly': {'quotaInfo': {'remainingFraction': 0.1, 'resetTime': 'claude-long'}},
+                'gemini-argon-wtu-weekly': {'remainingFraction': 0.0, 'resetTime': 'argon-long'},
+            }},
+        })
+        windows = {w['label']: w for w in result['windows']}
+        for label, remaining, reset in [
+            ('Gemini 5시간 한도 (현재 계정)', 80, 'short'),
+            ('Gemini 주간 한도 (현재 계정)', 20, 'long'),
+            ('Claude 5시간 한도 (현재 계정)', 70, 'claude-short'),
+            ('Claude 주간 한도 (현재 계정)', 10, 'claude-long'),
+            ('Argon 주간 한도 (현재 계정)', 0, 'argon-long'),
+        ]:
+            self.assertEqual(windows[label]['remaining_percent'], remaining)
+            self.assertEqual(windows[label]['reset_at'], reset)
+        self.assertFalse(any('기간 미확인' in label for label in windows))
+
+    def test_invalid_or_ambiguous_buckets_are_not_presented_as_quota(self):
+        for bucket in [None, [], {'remaining_fraction': True},
+                       {'remaining_fraction': 'NaN'}, {'remaining_fraction': 'Infinity'},
+                       {'remaining_fraction': -0.1}, {'remaining_fraction': 1.1},
+                       {'remaining_fraction': '1' * 400}]:
+            with self.subTest(bucket=bucket):
+                result = self.pool_view({'groups': [None, {'name': [], 'buckets': [bucket]},
+                    {'name': 'gemini-weekly', 'buckets': [bucket]}]})
+                self.assertEqual(result['windows'], [])
+        result = self.pool_view({'groups': [{'name': 'gemini-weekly', 'buckets': [
+            {'remaining_fraction': 0.8}, {'remaining_fraction': 0.2}]}]})
+        self.assertEqual(result['windows'], [])
+
+    def test_model_only_groups_remain_unclassified_when_api_quota_missing(self):
+        result = self.pool_view({'groups': [{'name': 'claude-sonnet-4-6', 'buckets': [
+            {'remaining_fraction': 0.4, 'reset_time': 'model-reset'}]}]})
+        self.assertEqual(len(result['windows']), 1)
+        self.assertEqual(result['windows'][0]['label'], 'Claude 모델 쿼터 (기간 미확인)')
+        self.assertEqual(result['windows'][0]['remaining_percent'], 40)
+
+    def test_null_alias_does_not_hide_a_valid_named_bucket(self):
+        result = self.pool_view({'nativeQuota': {'groups': {
+            'gemini-weekly': {'remainingFraction': None, 'remaining_fraction': 0.35,
+                              'resetTime': None, 'reset_time': 'weekly-reset'},
+        }}})
+        self.assertEqual(len(result['windows']), 1)
+        self.assertEqual(result['windows'][0]['remaining_percent'], 35)
+        self.assertEqual(result['windows'][0]['used_percent'], 65)
+        self.assertEqual(result['windows'][0]['reset_at'], 'weekly-reset')
 
 
 if __name__ == '__main__': unittest.main()

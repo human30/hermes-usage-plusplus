@@ -100,6 +100,7 @@ Get-ScheduledTaskInfo -TaskName Hermes_UsagePlus_Prices
 - 과거 캐시 0은 미보고일 수 있어 0%로 단정하지 않습니다. 과거 속도를 소급 생성하지 않습니다.
 - DeepSeek 원제공자 환산은 **PEAK 단가 기준 참고액**입니다. 사용 시간대·중국 공휴일을 소급 적용한 실제 청구액이 아닙니다. 날짜 없는 V4.1-Flash는 현재 공식 표의 같은 generation 참고 단가를 사용하며, 다른 날짜·generation 모델로 임의 치환하지 않습니다.
 - 계정 adapter: Nous, OpenAI Codex, Anthropic, OpenRouter, OpenCode Go. 실제 가용성은 인증과 서비스 응답에 따라 다릅니다. 현재 선택된 credential 기준이며 모든 계정 pool을 합산하지 않습니다.
+- Antigravity (`agy-gw`)는 로컬 pool 상태만 읽습니다. `gemini-5h`/`3p-5h`와 `gemini-weekly`/`3p-weekly` 등 명시된 버킷의 잔여량·reset을 각각 표시합니다. 모델별 쿼터를 5시간·주간 값으로 복제하지 않으며, 기간 정보가 없으면 **모델 쿼터 (기간 미확인)**로 표시합니다. 로컬 cache에 없는 기간별 한도를 얻기 위한 추가 네트워크 조회는 하지 않습니다.
 - Infron, Hive 등 검증된 balance adapter가 없는 서비스의 계정 카드는 표시하지 않습니다. 사용량 행 자체는 보존합니다. 공식 단가로 API 참고액만 계산하며 실제 청구액은 바꾸지 않습니다. 가격표·모델 대응·필수 cache 단가가 확인되지 않으면 환산 합계에서 제외합니다.
 
 ## 안전 구조

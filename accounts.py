@@ -47,12 +47,19 @@ def fetch_antigravity_pool() -> dict[str, Any]:
             return None, None
         sub = model_entry.get('quotaInfo')
         qi = sub if isinstance(sub, dict) else model_entry
-        rem = qi.get('remainingFraction') if isinstance(qi, dict) else None
-        reset_t = qi.get('resetTime') if isinstance(qi, dict) else None
-        if rem is not None:
+        rem = qi.get('remainingFraction')
+        if rem is None:
+            rem = qi.get('remaining_fraction')
+        reset_t = qi.get('resetTime')
+        if reset_t is None:
+            reset_t = qi.get('reset_time')
+        reset_t = reset_t if isinstance(reset_t, str) else None
+        if rem is not None and not isinstance(rem, bool):
             try:
-                return float(rem), reset_t
-            except (ValueError, TypeError):
+                fraction = float(rem)
+                if math.isfinite(fraction) and 0.0 <= fraction <= 1.0:
+                    return fraction, reset_t
+            except (ValueError, TypeError, OverflowError):
                 pass
         return None, reset_t
 
@@ -67,93 +74,56 @@ def fetch_antigravity_pool() -> dict[str, Any]:
     if not isinstance(models, dict):
         models = {}
 
-    windows = []
-    # Primary Gemini 5h rolling window
-    gemini_entry = models.get('gemini-2.5-pro') or models.get('gemini-2.5-flash') or {}
-    gemini_rem, gemini_reset = _extract_quota(gemini_entry)
-    if gemini_rem is not None:
-        rem_pct = round(gemini_rem * 100.0, 1)
-        windows.append(dict(
-            label='Gemini 5시간 한도 (현재 계정)',
-            used_percent=round(100.0 - rem_pct, 1),
-            remaining_percent=rem_pct,
-            reset_at=gemini_reset,
-            scope='account',
-            detail='Gemini 2.5 Pro / Flash',
-        ))
-
-    # Primary Claude 5h rolling window
-    claude_entry = models.get('claude-sonnet-4-6') or models.get('claude-opus-4-6-thinking') or {}
-    claude_rem, claude_reset = _extract_quota(claude_entry)
-    if claude_rem is not None:
-        rem_pct = round(claude_rem * 100.0, 1)
-        windows.append(dict(
-            label='Claude 5시간 한도 (현재 계정)',
-            used_percent=round(100.0 - rem_pct, 1),
-            remaining_percent=rem_pct,
-            reset_at=claude_reset,
-            scope='account',
-            detail='Claude Sonnet / Opus',
-        ))
-
-    # Weekly and Argon quotas from native groups or agy-gw pool groups
+    # Only exact, named window groups establish a duration. Model fractions do not.
     group_map = {}
-    if isinstance(active_acc.get('groups'), list):
-        for g in active_acc['groups']:
-            if isinstance(g, dict) and 'name' in g and isinstance(g.get('buckets'), list) and g['buckets']:
-                b0 = g['buckets'][0]
-                group_map[g['name']] = dict(
-                    remainingFraction=b0.get('remaining_fraction', b0.get('remainingFraction')),
-                    resetTime=b0.get('reset_time', b0.get('resetTime'))
-                )
-    native_quota = active_acc.get('nativeQuota') if isinstance(active_acc, dict) else {}
-    native_groups = native_quota.get('groups') if isinstance(native_quota, dict) else {}
+    groups = active_acc.get('groups')
+    if isinstance(groups, list):
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get('name'), str):
+                continue
+            buckets = group.get('buckets')
+            # Multiple unnamed buckets are ambiguous: never assume an index/period.
+            if isinstance(buckets, list) and len(buckets) == 1 and isinstance(buckets[0], dict):
+                group_map[group['name']] = buckets[0]
+    native_quota = active_acc.get('nativeQuota')
+    native_groups = native_quota.get('groups') if isinstance(native_quota, dict) else None
     if isinstance(native_groups, dict):
-        group_map.update(native_groups)
+        for name, entry in native_groups.items():
+            if _extract_quota(entry)[0] is not None:
+                group_map[name] = entry
 
-    if group_map:
-        # Gemini weekly (from gemini-weekly group or fallback to gemini-2.5-pro / flash)
-        gw_entry = group_map.get('gemini-weekly') or group_map.get('gemini-1.5-pro-weekly')
-        if not gw_entry and ('gemini-2.5-pro' in group_map or 'gemini-2.5-flash' in group_map):
-            gw_entry = group_map.get('gemini-2.5-pro') or group_map.get('gemini-2.5-flash')
-        gw_rem, gw_reset = _extract_quota(gw_entry)
-        if gw_rem is not None:
-            gw_pct = round(gw_rem * 100.0, 1)
-            windows.append(dict(
-                label='Gemini 주간 한도 (현재 계정)',
-                used_percent=round(100.0 - gw_pct, 1),
-                remaining_percent=gw_pct,
-                reset_at=gw_reset,
-                scope='account',
-                detail='Gemini Weekly Bucket',
-            ))
-        # Claude (3p) weekly
-        cw_entry = group_map.get('3p-weekly')
-        cw_rem, cw_reset = _extract_quota(cw_entry)
-        if cw_rem is not None:
-            cw_pct = round(cw_rem * 100.0, 1)
-            windows.append(dict(
-                label='Claude 주간 한도 (현재 계정)',
-                used_percent=round(100.0 - cw_pct, 1),
-                remaining_percent=cw_pct,
-                reset_at=cw_reset,
-                scope='account',
-                detail='Claude 3p Weekly Bucket',
-            ))
-        # Argon weekly
-        argon_entry = group_map.get('gemini-argon-wtu-weekly')
-        if argon_entry is not None:
-            ar_rem, ar_reset = _extract_quota(argon_entry)
-            if ar_rem is not None:
-                ar_pct = round(ar_rem * 100.0, 1)
-                windows.append(dict(
-                    label='Argon 주간 한도 (현재 계정)',
-                    used_percent=round(100.0 - ar_pct, 1),
-                    remaining_percent=ar_pct,
-                    reset_at=ar_reset,
-                    scope='account',
-                    detail='Gemini Argon WTU',
-                ))
+    windows = []
+
+    def append_window(label, entry, detail, scope='account'):
+        remaining, reset = _extract_quota(entry)
+        if remaining is None:
+            return False
+        percent = round(remaining * 100.0, 1)
+        windows.append(dict(label=label, used_percent=round(100.0 - percent, 1),
+                            remaining_percent=percent, reset_at=reset,
+                            scope=scope, detail=detail))
+        return True
+
+    for family, short_name, weekly_names, model_names, model_detail in (
+        ('Gemini', 'gemini-5h', ('gemini-weekly', 'gemini-1.5-pro-weekly'),
+         ('gemini-2.5-pro', 'gemini-2.5-flash'), 'Gemini 2.5 Pro / Flash'),
+        ('Claude', '3p-5h', ('3p-weekly',),
+         ('claude-sonnet-4-6', 'claude-opus-4-6-thinking'), 'Claude Sonnet / Opus'),
+    ):
+        has_short = append_window(f'{family} 5시간 한도 (현재 계정)',
+                                  group_map.get(short_name), f'{short_name} Bucket')
+        if not has_short:
+            for name in model_names:
+                entry = models.get(name)
+                if _extract_quota(entry)[0] is None:
+                    entry = group_map.get(name)
+                if append_window(f'{family} 모델 쿼터 (기간 미확인)', entry, model_detail, 'model'):
+                    break
+        for name in weekly_names:
+            if append_window(f'{family} 주간 한도 (현재 계정)', group_map.get(name), f'{name} Bucket'):
+                break
+    append_window('Argon 주간 한도 (현재 계정)', group_map.get('gemini-argon-wtu-weekly'),
+                  'Gemini Argon WTU')
 
     if current and '@' in current:
         c_local, _, c_dom = current.partition('@')
@@ -161,6 +131,7 @@ def fetch_antigravity_pool() -> dict[str, Any]:
     else:
         cur_masked = current or "미지정"
     details = [
+        '5시간·주간 한도는 명시된 기간 버킷만 표시합니다. 모델 쿼터에서 추정하지 않습니다.',
         safe_text(f'활성 계정: {cur_masked} (풀 총 {len(queue)}개 계정 가용)'),
     ]
     for email in queue:
