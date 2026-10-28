@@ -8,6 +8,6 @@ Wants=network-online.target
 Type=oneshot
 UMask=0077
 Environment=PYTHONUNBUFFERED=1
-# @PYTHON@ is rendered by scripts/install-schedule.sh; TMPDIR stays user-owned.
+# The interpreter and plugin paths are rendered by scripts/install-schedule.sh.
 ExecStart=@PYTHON@ @PLUGIN@/pricing_maintenance.py --all-homes --json
 TimeoutStartSec=900
