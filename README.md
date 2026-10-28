@@ -4,7 +4,7 @@ Hermes용 사용량·계정 한도 플러그인. 코어 수정 없이 웹 Dashbo
 
 ## 기능
 
-- 모델/provider/billing mode별 main·auxiliary 호출, 입력·출력·reasoning·cache read/write tokens
+- 모델/provider별 main·auxiliary 호출, 입력·출력·reasoning·cache read/write tokens. 같은 제공자·같은 모델은 billing mode가 달라도 한 행으로 합산하고, 표기가 다른 원본 이름은 `변형 통합:` 줄에 남깁니다.
 - 관측된 캐시 적중률: `cache_read / (uncached_input + cache_read + cache_write)`
 - 설치 후 측정되는 처리속도: `sum(output_tokens) / sum(API request seconds)`
 - 실제 청구액, Hermes 기록의 추정 비용, 최신 공식 단가의 **API 환산 참고액**을 분리
@@ -110,7 +110,7 @@ Get-ScheduledTaskInfo -TaskName Hermes_UsagePlus_Prices
 - 공식 가격은 현재의 기본 구간 참고 단가입니다. 과거 가격, long-context·Fast·Batch·지역 요율·도구 비용을 재구성하지 않습니다. cache TTL도 source의 명시된 기본 조건만 적용합니다.
 - 유료 경로는 해당 제공자의 공식 단가를 우선하며, 무료·가격 미공개 경로는 모델 원제공자의 공식 API 단가로 환산합니다. `900k` 같은 GPT context variant, Fast variant, Gemini effort variant는 정확히 게시된 별도 단가가 없으면 표준 모델 참고가를 사용합니다. 원래 모델명과 실제 청구액(무료 0 포함)은 변경하지 않습니다.
 - 미확인 모델은 환산 합계에서 제외하며 부분 합계로 표시합니다. 구독의 API 환산액은 실제 청구액이나 환급 가능한 금액이 아닙니다.
-- 속도는 첫 토큰 대기까지 포함하며 순수 decode 속도가 아닙니다. 속도는 provider/model 전체 표본 기준이며 billing mode별 측정이 아닙니다. 동일 provider/model의 여러 billing mode 행에서 같은 통계가 보일 수 있습니다.
+- 속도는 첫 토큰 대기까지 포함하며 순수 decode 속도가 아닙니다. 속도는 provider/model 전체 표본 기준이며 billing mode별 측정이 아닙니다. 같은 provider/model의 여러 billing mode는 한 행으로 합쳐 그 표본을 함께 씁니다.
 - 과거 캐시 0은 미보고일 수 있어 0%로 단정하지 않습니다. 과거 속도를 소급 생성하지 않습니다.
 - DeepSeek 원제공자 환산은 **PEAK 단가 기준 참고액**입니다. 사용 시간대·중국 공휴일을 소급 적용한 실제 청구액이 아닙니다. 날짜 없는 V4.1-Flash는 현재 공식 표의 같은 generation 참고 단가를 사용하며, 다른 날짜·generation 모델로 임의 치환하지 않습니다.
 - 계정 adapter: Nous, OpenAI Codex, Anthropic, OpenRouter, OpenCode Go. 실제 가용성은 인증과 서비스 응답에 따라 다릅니다. 현재 선택된 credential 기준이며 모든 계정 pool을 합산하지 않습니다.
@@ -137,7 +137,7 @@ node --test ./tests/ui.test.cjs
 hermes plugins doctor usage-plus
 ```
 
-가격 우선순위: **해당 provider의 공식 카탈로그 단가 → (없으면) 모델 소유자의 공식 API 단가**. 어느 쪽으로도 단가를 확인하지 못한 모델은 화면에서 `미확인`으로 남고, 일일 감사가 그 목록을 실패로 보고합니다. Gemini는 추론 단계별 경로명(`-low`, `-high`, `-xhigh` …)이 같은 모델·같은 단가이므로 제공자별 한 행으로 합쳐 표시하고 원래 이름은 `변형 통합:` 줄에 남깁니다.
+가격 우선순위: **해당 provider의 공식 카탈로그 단가 → (없으면) 모델 소유자의 공식 API 단가**. 어느 쪽으로도 단가를 확인하지 못한 모델은 화면에서 `미확인`으로 남고, 일일 감사가 그 목록을 실패로 보고합니다. Gemini는 추론 단계별 경로명(`-low`, `-high`, `-xhigh` …)이 같은 모델·같은 단가이므로 제공자별 한 행으로 합쳐 표시하고 원래 이름은 `변형 통합:` 줄에 남깁니다. 같은 이유로 **하나의 제공자 안에서 대소문자만 다른 표기**(`deepseek-ai/DeepSeek-V4.1-Flash-1017` ↔ `deepseek-ai/deepseek-v4.1-flash-1017`)와 **여러 billing mode**(`chat_completions`, `subscription_included` …)도 한 행으로 합치며, 표시 이름은 접미사 없는 원래 모델명을 우선합니다.
 
 Python 테스트는 Hermes Python 환경이 필요합니다. UI 테스트는 기존 Hermes source의 React/ReactDOM/React Query/jsdom을 사용합니다. 소스 경로가 기본 sibling `../../hermes-agent`와 다르면 `$env:HERMES_CORE_DIR`를 지정하세요. 실제 서비스 fixture와 테스트용 합성 fixture를 구분합니다.
 

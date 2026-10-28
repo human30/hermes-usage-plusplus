@@ -11,6 +11,12 @@ const number = v => finite(v) ? numberFormat.format(v) : '미확인';
 const money = v => finite(v) ? `$${moneyFormat.format(v)}` : '미확인';
 const priceBasis = b => ({ route: '제공자 공식 카탈로그', provider_reference: '제공자 API 참조',
   native_reference: '모델 공식 API' })[b] || '단가 미확인';
+// One row per provider+model: every billing mode of that model is shown, never split apart.
+const billingLabel = m => {
+  const modes = (Array.isArray(m?.billing_modes) ? m.billing_modes : String(m?.billing_mode || '').split(','))
+    .filter(v => typeof v === 'string' && v.trim()).map(v => v.trim()).slice(0, 8);
+  return modes.length ? modes.join(' · ') : '결제 방식 미확인';
+};
 const date = v => {
   if (v == null) return '미확인';
   const d = new Date(typeof v === 'number' ? v * 1000 : v);
@@ -123,7 +129,7 @@ function ModelTable({ data }) {
         h('caption', null, '모델별 사용량 (기간 내 누적)'),
         h('thead', null, h('tr', null, ...headers.map(v => h('th', { key: v, scope: 'col' }, v)))),
         h('tbody', null, ...models.map((m, i) => h('tr', { key: `${m.provider}-${m.model}-${i}` },
-          h('th', { scope: 'row' }, String(m.model), h('p', { className: 'usage-plus-muted' }, `${m.provider || '미확인'} · ${m.billing_mode || '결제 방식 미확인'}`),
+          h('th', { scope: 'row' }, String(m.model), h('p', { className: 'usage-plus-muted' }, `${m.provider || '미확인'} · ${billingLabel(m)}`),
             Array.isArray(m.model_variants) && m.model_variants.length > 1
               ? h('p', { className: 'usage-plus-muted' }, `변형 통합: ${m.model_variants.join(' · ')}`) : null),
           h('td', null, `API 호출 ${number(m.api_calls)}`, h('p', null, `main ${number(m.main_calls)} / aux ${number(m.aux_calls)}`), h('p', null, `세션 ${number(m.sessions)}`)),
@@ -156,6 +162,7 @@ function UsageNotes({ days, summary, accounts }) {
   return h('section', { className: 'usage-plus-section usage-plus-notes', 'aria-label': '안내 및 참고사항' }, h('h2', null, '안내 및 참고사항'),
     h('p', { className: 'usage-plus-muted' }, `최근 ${days}일 안에 시작한 세션의 전체 생애 누적 사용량입니다 (session_started_at 기준). 정확한 일별 지출이 아닙니다. 기간 밖에서 발생한 해당 세션의 사용량도 포함됩니다.`),
     h('p', { className: 'usage-plus-muted' }, '입력 tokens는 캐시 제외 · prompt tokens는 입력 + 캐시 읽기 + 캐시 쓰기. 과거 캐시 0은 미보고일 수 있으며 0% 적중의 증거가 아닙니다.'),
+    h('p', { className: 'usage-plus-muted' }, '같은 제공자·같은 모델은 한 행입니다. 결제 방식이 여러 개면 모두 표기하고, Gemini 추론 단계(high·low 등)와 대소문자만 다른 표기는 같은 모델로 묶어 변형으로 남깁니다.'),
     h('p', { className: 'usage-plus-muted' }, 'API 환산은 가격 스냅샷 기준이며 실제 청구액이 아닙니다. 미확인 모델 비용은 합산하지 않습니다.'),
     h('p', { className: 'usage-plus-muted' }, '계정 잔액·크레딧은 제공자가 전달한 값이며, 실제 청구 합계나 API 환산액이 아닙니다. 모델 범위와 계정 공유 한도를 구분합니다.'),
     h('details', { className: 'usage-plus-note usage-plus-muted' }, h('summary', null, '요청 속도와 표본 안내'), h('p', null, 'provider/model 전체 속도 (billing mode 공통 표본) = 출력 tokens / 전체 API 요청 시간 (first-token latency 포함). 순수 decode tokens/s가 아닙니다. timing 표본은 새로 수집한 요청에만 있습니다.')),

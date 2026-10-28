@@ -73,6 +73,55 @@ class SummaryTests(unittest.TestCase):
             self.assertEqual(other['model_variants'], ['gemini-3.8-flash-high'])
             self.assertEqual(before, (home / 'state.db').read_bytes(), 'merge must stay read-only')
 
+    def test_billing_modes_and_recased_spellings_never_split_one_provider_model(self):
+        from usage_core import build_summary
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            con = sqlite3.connect(home / 'state.db')
+            con.executescript("""
+                CREATE TABLE sessions(id TEXT PRIMARY KEY, started_at REAL);
+                INSERT INTO sessions VALUES ('s', 1000000);
+                CREATE TABLE session_model_usage(session_id TEXT, model TEXT, billing_provider TEXT,
+                    billing_mode TEXT, task TEXT, api_call_count INTEGER, input_tokens INTEGER,
+                    output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+                    reasoning_tokens INTEGER, estimated_cost_usd REAL, actual_cost_usd REAL, cost_status TEXT);
+                INSERT INTO session_model_usage VALUES ('s','gemini-3.8-flash','antigravity-oauth','','',2,100,20,0,0,0,0,0,'unknown');
+                INSERT INTO session_model_usage VALUES ('s','gemini-3.8-flash','antigravity-oauth','chat_completions','',1,10,5,0,0,0,0,0,'unknown');
+                INSERT INTO session_model_usage VALUES ('s','gemini-3.8-flash-high','antigravity-oauth','chat_completions','',3,7,1,0,0,0,0,0,'unknown');
+                INSERT INTO session_model_usage VALUES ('s','gemini-3.8-flash','google','','',1,1,1,0,0,0,0,0,'unknown');
+                INSERT INTO session_model_usage VALUES ('s','deepseek-ai/DeepSeek-V4.1-Flash-1017','custom','','',2,4,2,0,0,0,0,0,'unknown');
+                INSERT INTO session_model_usage VALUES ('s','deepseek-ai/deepseek-v4.1-flash-1017','custom','','',5,10,5,0,0,0,0,0,'unknown');
+            """)
+            con.commit()
+            con.close()
+            before = (home / 'state.db').read_bytes()
+            result = build_summary(home, now=1000010, price_lookup=lambda p, m: None)
+            rows = {(r['provider'], r['model']): r for r in result['models']}
+            self.assertEqual(len(result['models']), 3, 'one row per provider and model')
+            merged = rows[('antigravity-oauth', 'gemini-3.8-flash')]
+            self.assertEqual(merged['api_calls'], 6)
+            self.assertEqual(merged['input_tokens'], 117)
+            self.assertEqual(merged['output_tokens'], 26)
+            self.assertEqual(merged['sessions'], 1)
+            # Two billing modes of the same model stay on one row and are both shown.
+            self.assertEqual(merged['billing_modes'], ['chat_completions'])
+            self.assertEqual(merged['billing_mode'], 'chat_completions')
+            self.assertEqual(merged['model_variants'],
+                             ['gemini-3.8-flash', 'gemini-3.8-flash-high'])
+            self.assertEqual(merged['merged_models'], ['gemini-3.8-flash-high'])
+            # A different provider is a different bill: never merged.
+            self.assertEqual(rows[('google', 'gemini-3.8-flash')]['api_calls'], 1)
+            self.assertEqual(rows[('google', 'gemini-3.8-flash')]['billing_modes'], [])
+            # Provider catalogs re-case the same transport id; that is one model.
+            deepseek = rows[('custom', 'deepseek-ai/deepseek-v4.1-flash-1017')]
+            self.assertEqual(deepseek['api_calls'], 7)
+            self.assertEqual(deepseek['input_tokens'], 14)
+            self.assertEqual(deepseek['sessions'], 1)
+            self.assertEqual(deepseek['merged_models'], ['deepseek-ai/DeepSeek-V4.1-Flash-1017'])
+            self.assertEqual(result['totals']['models'], 3)
+            self.assertEqual(result['totals']['api_calls'], 14)
+            self.assertEqual(before, (home / 'state.db').read_bytes(), 'merge must stay read-only')
+
     def test_cost_sum_requires_every_corresponding_cost_with_accepted_status(self):
         from usage_core import build_summary
         with tempfile.TemporaryDirectory() as tmp:

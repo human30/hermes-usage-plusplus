@@ -328,6 +328,34 @@ test('both surfaces isolate render failures in a React error boundary', async ()
   }
 });
 
+test('both surfaces list every billing mode of one provider+model on a single row', async () => {
+  for (const surface of ['desktop', 'dashboard']) {
+    const data = summary();
+    data.models = [
+      { ...data.models[0], model: 'gemini-3.8-flash', provider: 'antigravity-oauth',
+        billing_mode: 'chat_completions, subscription_included',
+        billing_modes: ['chat_completions', 'subscription_included'],
+        model_variants: ['gemini-3.8-flash', 'gemini-3.8-flash-high'], merged_models: ['gemini-3.8-flash-high'] },
+      { ...data.models[0], model: 'single-mode-model', provider: 'p', billing_mode: 'subscription',
+        billing_modes: undefined, model_variants: ['single-mode-model'], merged_models: [] }
+    ];
+    data.totals = { ...data.totals, models: 2 };
+    const fetcher = async p => p.includes('/summary') ? data : accounts();
+    const d = surface === 'desktop' ? loadDesktop(fetcher) : loadDashboard(fetcher);
+    const ui = await mount(d.Page, surface === 'desktop');
+    try {
+      const rows = [...ui.container.querySelectorAll('tbody tr')];
+      assert.equal(rows.length, 2);
+      const merged = rows[0].querySelector('th[scope="row"]').textContent;
+      assert.match(merged, /antigravity-oauth · chat_completions · subscription_included/);
+      assert.match(merged, /변형 통합: gemini-3\.8-flash · gemini-3\.8-flash-high/);
+      const single = rows[1].querySelector('th[scope="row"]').textContent;
+      assert.match(single, /^single-mode-model.*p · subscription/);
+      assert.doesNotMatch(single, /변형 통합/);
+    } finally { await ui.close(); }
+  }
+});
+
 test('desktop registers a standalone page and renders the real schema without unsafe money assumptions', async () => {
   const calls = [];
   const d = loadDesktop(async p => { calls.push(p); return p.startsWith('/summary') ? summary() : accounts(); });

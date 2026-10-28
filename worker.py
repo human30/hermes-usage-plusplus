@@ -38,7 +38,7 @@ def summary(home, days):
     try:
         timings = read_timing(home, time.time()-days*86400)
         for row in result['models']:
-            timing = timings.get((row['provider'], row['model']))
+            timing = timings.get((row['provider'], row['model'].casefold()))
             if timing:
                 row.update({k:timing[k] for k in ('avg_tps','avg_latency_s','timing_samples','timing_scope')})
     except Exception:

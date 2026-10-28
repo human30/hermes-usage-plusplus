@@ -59,6 +59,29 @@ class TelemetryTests(unittest.TestCase):
             self.assertEqual(merged['avg_tps'], 600 / 12)
             self.assertEqual(merged['avg_latency_s'], 4)
 
+    def test_timing_keeps_recased_spellings_on_one_model(self):
+        from telemetry import make_record, save_record, read_timing
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            for index, (model, duration, output) in enumerate([
+                    ('DeepSeek-V4.1-Flash-1017', 2.0, 100),
+                    ('deepseek-v4.1-flash-1017', 8.0, 100)]):
+                save_record(home, make_record(dict(api_request_id=f'r{index}', session_id='s',
+                    model=model, provider='custom', api_duration=duration,
+                    started_at=1000, usage={'output_tokens': output})))
+            con = sqlite3.connect(home / 'state.db')
+            con.execute('CREATE TABLE sessions(id TEXT, started_at REAL, model TEXT)')
+            con.execute("INSERT INTO sessions VALUES('s',1000,'x')")
+            con.commit()
+            con.close()
+            result = read_timing(home, 999)
+            self.assertEqual(list(result), [('custom', 'deepseek-v4.1-flash-1017')])
+            merged = result[('custom', 'deepseek-v4.1-flash-1017')]
+            self.assertEqual(merged['timing_samples'], 2)
+            self.assertEqual(merged['avg_tps'], 20)
+            self.assertEqual(merged['avg_latency_s'], 5)
+
     def test_read_timing_graceful_without_state_db(self):
         from telemetry import make_record, save_record, read_timing
         with tempfile.TemporaryDirectory() as tmp:

@@ -4,6 +4,9 @@ export interface ModelUsage {
   model: string;
   provider: string;
   billing_mode: 'subscription' | 'api' | 'included' | 'free' | string;
+  billing_modes?: string[];
+  model_variants?: string[];
+  merged_models?: string[];
   api_calls: number;
   main_calls: number;
   aux_calls: number;

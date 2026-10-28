@@ -28,6 +28,11 @@ def canonical_model(model):
     return name
 
 
+def group_key(model):
+    """One row per provider+model: billing modes and re-cased spellings never split it."""
+    return canonical_model(model).casefold()
+
+
 def open_readonly(path: Path):
     con = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=0.25)
     con.row_factory = sqlite3.Row
@@ -83,8 +88,12 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
     days = max(1, min(365, int(days)))
     cutoff = now - days * 86400
     sums = ','.join(f'SUM(u.{key}) AS {key}' for key in COUNTERS)
-    sql = f'''SELECT canonical_model(u.model) AS model, u.billing_provider AS provider, u.billing_mode,
-        GROUP_CONCAT(DISTINCT u.model) AS model_variants,
+    sql = f'''SELECT COALESCE(MAX(CASE WHEN canonical_model(u.model)=u.model THEN u.model END),
+            canonical_model(MAX(u.model))) AS model,
+        u.billing_provider AS provider,
+        CASE WHEN COUNT(DISTINCT NULLIF(TRIM(u.billing_mode), ''))=0 THEN ''
+             ELSE GROUP_CONCAT(DISTINCT NULLIF(TRIM(u.billing_mode), '')) END AS billing_mode,
+        GROUP_CONCAT(u.model, char(31)) AS model_variants,
         {sums}, SUM(u.api_call_count) AS api_calls,
         SUM(CASE WHEN u.task='' THEN u.api_call_count ELSE 0 END) AS main_calls,
         SUM(CASE WHEN u.task!='' THEN u.api_call_count ELSE 0 END) AS aux_calls,
@@ -95,7 +104,7 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
              THEN SUM(u.estimated_cost_usd) END AS estimated_cost_usd
         FROM session_model_usage u JOIN sessions s ON s.id=u.session_id
         WHERE s.started_at >= ?
-        GROUP BY canonical_model(u.model),u.billing_provider,u.billing_mode
+        GROUP BY group_key(u.model),u.billing_provider
         ORDER BY SUM(u.input_tokens+u.cache_read_tokens+u.cache_write_tokens+u.output_tokens) DESC
         LIMIT 1000'''
     db_path = home / 'state.db'
@@ -104,6 +113,7 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
         try:
             with closing(open_readonly(db_path)) as con:
                 con.create_function('canonical_model', 1, canonical_model, deterministic=True)
+                con.create_function('group_key', 1, group_key, deterministic=True)
                 models = [dict(row) for row in con.execute(sql, (cutoff,))]
         except sqlite3.OperationalError:
             models = []
@@ -114,7 +124,10 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
     for row in models:
         for key in (*COUNTERS, 'api_calls', 'main_calls', 'aux_calls'):
             row[key] = int(row[key] or 0)
-        row['model_variants'] = sorted({name for name in (row.pop('model_variants', '') or '').split(',') if name})
+        row['model_variants'] = sorted({name for name in (row.pop('model_variants', '') or '').split('\x1f') if name})
+        row['billing_modes'] = [mode.strip() for mode in (row.get('billing_mode') or '').split(',') if mode.strip()]
+        row['billing_mode'] = ', '.join(row['billing_modes'])
+        row['merged_models'] = [name for name in row['model_variants'] if name != row['model']]
         row['prompt_tokens'] = row['input_tokens'] + row['cache_read_tokens'] + row['cache_write_tokens']
         observed = row['cache_read_tokens'] > 0 or row['cache_write_tokens'] > 0
         row['cache_status'] = 'observed' if observed else 'unknown'
