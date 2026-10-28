@@ -33,13 +33,16 @@ TMP_SERVICE=$(mktemp "${UNIT_DIR}/.usage-plus-prices.service.XXXXXX")
 TMP_TIMER=$(mktemp "${UNIT_DIR}/.usage-plus-prices.timer.XXXXXX")
 trap 'rm -f "${TMP_SERVICE}" "${TMP_TIMER}"' EXIT INT HUP TERM
 
-# Refuse to overwrite a unit that belongs to something else.
-for existing in "${SERVICE}" "${TIMER}"; do
-    if [ -f "${existing}" ] && ! grep -q "${PLUGIN_DIR}" "${existing}"; then
-        echo "refusing to overwrite foreign unit: ${existing}" >&2
-        exit 1
-    fi
-done
+# Refuse to overwrite a unit that belongs to something else. The service names
+# this checkout; the timer only names the service it drives.
+if [ -f "${SERVICE}" ] && ! grep -qF -- "${PLUGIN_DIR}" "${SERVICE}"; then
+    echo "refusing to overwrite foreign unit: ${SERVICE}" >&2
+    exit 1
+fi
+if [ -f "${TIMER}" ] && ! grep -qF -- "Unit=usage-plus-prices.service" "${TIMER}"; then
+    echo "refusing to overwrite foreign unit: ${TIMER}" >&2
+    exit 1
+fi
 
 sed -e "s#@PYTHON@#${PYTHON}#g" -e "s#@PLUGIN@#${PLUGIN_DIR}#g" \
     "${PLUGIN_DIR}/scripts/systemd/usage-plus-prices.service" > "${TMP_SERVICE}"
