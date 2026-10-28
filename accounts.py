@@ -82,9 +82,19 @@ def fetch_antigravity_pool() -> dict[str, Any]:
             if not isinstance(group, dict) or not isinstance(group.get('name'), str):
                 continue
             buckets = group.get('buckets')
-            # Multiple unnamed buckets are ambiguous: never assume an index/period.
-            if isinstance(buckets, list) and len(buckets) == 1 and isinstance(buckets[0], dict):
-                group_map[group['name']] = buckets[0]
+            # Native groups contain multiple windows, identified by bucket ID,
+            # often weekly BEFORE 5h. Never infer a period from array order.
+            if not isinstance(buckets, list):
+                continue
+            for bucket in buckets:
+                if not isinstance(bucket, dict):
+                    continue
+                bucket_id = bucket.get('id')
+                if isinstance(bucket_id, str):
+                    group_map[bucket_id] = bucket
+                elif len(buckets) == 1:
+                    # Older agy-gw model/named groups have one anonymous bucket.
+                    group_map[group['name']] = bucket
     native_quota = active_acc.get('nativeQuota')
     native_groups = native_quota.get('groups') if isinstance(native_quota, dict) else None
     if isinstance(native_groups, dict):

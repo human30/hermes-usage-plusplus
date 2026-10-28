@@ -120,5 +120,33 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual(result['windows'][0]['used_percent'], 65)
         self.assertEqual(result['windows'][0]['reset_at'], 'weekly-reset')
 
+    def test_bucket_ids_separate_windows_independently_of_group_name_and_order(self):
+        result = self.pool_view({'groups': [
+            {'name': 'Gemini Models', 'buckets': [
+                {'id': 'gemini-weekly', 'window': 'weekly', 'remaining_fraction': 0.25, 'reset_time': 'g-long'},
+                {'id': 'gemini-5h', 'window': '5h', 'remaining_fraction': 0.95, 'reset_time': 'g-short'},
+            ]},
+            {'name': 'Claude and GPT models', 'buckets': [
+                {'id': '3p-5h', 'window': '5h', 'remaining_fraction': 0.8, 'reset_time': 'c-short'},
+                None,
+                {'id': '3p-weekly', 'window': 'weekly', 'remaining_fraction': 0.35, 'reset_time': 'c-long'},
+            ]},
+            {'name': 'Gemini 4 Argon', 'buckets': [
+                {'id': 'gemini-argon-wtu-weekly', 'window': 'weekly', 'remaining_fraction': 0.0},
+            ]},
+        ]})
+        windows = {w['label']: w for w in result['windows']}
+        self.assertEqual(len(windows), 5)
+        for label, remaining, reset in [
+            ('Gemini 5시간 한도 (현재 계정)', 95, 'g-short'),
+            ('Gemini 주간 한도 (현재 계정)', 25, 'g-long'),
+            ('Claude 5시간 한도 (현재 계정)', 80, 'c-short'),
+            ('Claude 주간 한도 (현재 계정)', 35, 'c-long'),
+            ('Argon 주간 한도 (현재 계정)', 0, None),
+        ]:
+            self.assertEqual(windows[label]['remaining_percent'], remaining)
+            self.assertEqual(windows[label]['used_percent'], 100 - remaining)
+            self.assertEqual(windows[label]['reset_at'], reset)
+
 
 if __name__ == '__main__': unittest.main()
