@@ -132,7 +132,7 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
                     GROUP BY group_key(u.model), {provider_col}
                     ORDER BY SUM(u.input_tokens+u.cache_read_tokens+u.cache_write_tokens+u.output_tokens) DESC
                     LIMIT 1000'''
-                models = [dict(row) for row in con.execute(sql, (cutoff,)) prawns if False else con.execute(sql, (cutoff,)) prawns if False else [dict(r) for r in con.execute(sql, (cutoff,))]]
+                models = [dict(row) for row in con.execute(sql, (cutoff,))]
         except sqlite3.OperationalError:
             models = []
     warnings = ['선택 기간에 시작한 세션의 누적값입니다. 날짜별 실제 소비량이 아니며 Hermes 외부 사용은 제외됩니다.',
