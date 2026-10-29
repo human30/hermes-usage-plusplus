@@ -10,21 +10,32 @@ from pathlib import Path
 
 COUNTERS = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens', 'reasoning_tokens')
 # Gemini exposes one priced model behind reasoning-effort route names
-# (gemini-3.8-flash, -low, -high). They are one model with one official tariff,
-# so they are reported as one row; the raw names stay visible as variants.
+# (gemini-3.8-flash, -low, -high). Snapshot checkpoints (-1017, -0125, -20241022)
+# and gateway wrappers are also collapsed onto the canonical model ID so
+# identical models are never split into multiple rows.
 GEMINI_EFFORT = re.compile(r'-(?:minimal|none|low|medium|high|xhigh|max|ultra)$')
+SNAPSHOT_SUFFIX = re.compile(r'-(?:(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])|20\d{6}|20\d{2}-\d{2}-\d{2}|\d{4})$')
 
 
 def canonical_model(model):
-    """Collapse published Gemini reasoning-effort route names onto the model ID."""
-    if not isinstance(model, str) or not model.startswith('gemini-'):
+    """Collapse aliases, reasoning-effort route names, and dated snapshots onto the model ID."""
+    if not isinstance(model, str):
         return model
-    name = model
-    for _ in range(3):
-        stripped = GEMINI_EFFORT.sub('', name)
-        if stripped == name:
+    name = model.strip()
+    for prefix in ('google-antigravity/', 'aistudio/'):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
             break
-        name = stripped
+    if 'gemini-' in name.lower():
+        for _ in range(3):
+            stripped = GEMINI_EFFORT.sub('', name)
+            if stripped == name:
+                break
+            name = stripped
+    if any(k in name.lower() for k in ('deepseek', 'gpt-', 'claude-')):
+        stripped = SNAPSHOT_SUFFIX.sub('', name)
+        if stripped != name:
+            name = stripped
     return name
 
 
