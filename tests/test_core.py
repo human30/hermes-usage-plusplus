@@ -113,11 +113,12 @@ class SummaryTests(unittest.TestCase):
             self.assertEqual(rows[('google', 'gemini-3.8-flash')]['api_calls'], 1)
             self.assertEqual(rows[('google', 'gemini-3.8-flash')]['billing_modes'], [])
             # Provider catalogs re-case the same transport id; that is one model.
-            deepseek = rows[('custom', 'deepseek-ai/deepseek-v4.1-flash-1017')]
+            deepseek = rows[('custom', 'deepseek-ai/deepseek-v4.1-flash')]
             self.assertEqual(deepseek['api_calls'], 7)
             self.assertEqual(deepseek['input_tokens'], 14)
             self.assertEqual(deepseek['sessions'], 1)
-            self.assertEqual(deepseek['merged_models'], ['deepseek-ai/DeepSeek-V4.1-Flash-1017'])
+            self.assertEqual(sorted(deepseek['merged_models']),
+                             ['deepseek-ai/DeepSeek-V4.1-Flash-1017', 'deepseek-ai/deepseek-v4.1-flash-1017'])
             self.assertEqual(result['totals']['models'], 3)
             self.assertEqual(result['totals']['api_calls'], 14)
             self.assertEqual(before, (home / 'state.db').read_bytes(), 'merge must stay read-only')

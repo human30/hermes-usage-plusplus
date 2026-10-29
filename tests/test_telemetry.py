@@ -76,8 +76,8 @@ class TelemetryTests(unittest.TestCase):
             con.commit()
             con.close()
             result = read_timing(home, 999)
-            self.assertEqual(list(result), [('custom', 'deepseek-v4.1-flash-1017')])
-            merged = result[('custom', 'deepseek-v4.1-flash-1017')]
+            self.assertEqual(list(result), [('custom', 'deepseek-v4.1-flash')])
+            merged = result[('custom', 'deepseek-v4.1-flash')]
             self.assertEqual(merged['timing_samples'], 2)
             self.assertEqual(merged['avg_tps'], 20)
             self.assertEqual(merged['avg_latency_s'], 5)
