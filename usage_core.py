@@ -99,25 +99,6 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
     days = max(1, min(365, int(days)))
     cutoff = now - days * 86400
     sums = ','.join(f'SUM(u.{key}) AS {key}' for key in COUNTERS)
-    sql = f'''SELECT COALESCE(MAX(CASE WHEN canonical_model(u.model)=u.model THEN u.model END),
-            canonical_model(MAX(u.model))) AS model,
-        u.billing_provider AS provider,
-        CASE WHEN COUNT(DISTINCT NULLIF(TRIM(u.billing_mode), ''))=0 THEN ''
-             ELSE GROUP_CONCAT(DISTINCT NULLIF(TRIM(u.billing_mode), '')) END AS billing_mode,
-        GROUP_CONCAT(u.model, char(31)) AS model_variants,
-        {sums}, SUM(u.api_call_count) AS api_calls,
-        SUM(CASE WHEN u.task='' THEN u.api_call_count ELSE 0 END) AS main_calls,
-        SUM(CASE WHEN u.task!='' THEN u.api_call_count ELSE 0 END) AS aux_calls,
-        COUNT(DISTINCT u.session_id) AS sessions,
-        CASE WHEN MIN(CASE WHEN u.cost_status='actual' AND u.actual_cost_usd IS NOT NULL THEN 1 ELSE 0 END)=1
-             THEN SUM(u.actual_cost_usd) END AS actual_cost_usd,
-        CASE WHEN MIN(CASE WHEN u.cost_status IN ('actual','estimated','included') AND u.estimated_cost_usd IS NOT NULL THEN 1 ELSE 0 END)=1
-             THEN SUM(u.estimated_cost_usd) END AS estimated_cost_usd
-        FROM session_model_usage u JOIN sessions s ON s.id=u.session_id
-        WHERE s.started_at >= ?
-        GROUP BY group_key(u.model),u.billing_provider
-        ORDER BY SUM(u.input_tokens+u.cache_read_tokens+u.cache_write_tokens+u.output_tokens) DESC
-        LIMIT 1000'''
     db_path = home / 'state.db'
     models = []
     if db_path.is_file():
@@ -125,7 +106,33 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
             with closing(open_readonly(db_path)) as con:
                 con.create_function('canonical_model', 1, canonical_model, deterministic=True)
                 con.create_function('group_key', 1, group_key, deterministic=True)
-                models = [dict(row) for row in con.execute(sql, (cutoff,))]
+                session_cols = {r[1] for r in con.execute('PRAGMA table_info(sessions)').fetchall()}
+                if 'billing_provider' in session_cols:
+                    provider_col = "COALESCE(NULLIF(TRIM(u.billing_provider), ''), NULLIF(TRIM(s.billing_provider), ''), '')"
+                elif 'model_provider' in session_cols:
+                    provider_col = "COALESCE(NULLIF(TRIM(u.billing_provider), ''), NULLIF(TRIM(s.model_provider), ''), '')"
+                else:
+                    provider_col = "COALESCE(u.billing_provider, '')"
+                sql = f'''SELECT COALESCE(MAX(CASE WHEN canonical_model(u.model)=u.model THEN u.model END),
+                        canonical_model(MAX(u.model))) AS model,
+                    {provider_col} AS provider,
+                    CASE WHEN COUNT(DISTINCT NULLIF(TRIM(u.billing_mode), ''))=0 THEN ''
+                         ELSE GROUP_CONCAT(DISTINCT NULLIF(TRIM(u.billing_mode), '')) END AS billing_mode,
+                    GROUP_CONCAT(u.model, char(31)) AS model_variants,
+                    {sums}, SUM(u.api_call_count) AS api_calls,
+                    SUM(CASE WHEN u.task='' THEN u.api_call_count ELSE 0 END) AS main_calls,
+                    SUM(CASE WHEN u.task!='' THEN u.api_call_count ELSE 0 END) AS aux_calls,
+                    COUNT(DISTINCT u.session_id) AS sessions,
+                    CASE WHEN MIN(CASE WHEN u.cost_status='actual' AND u.actual_cost_usd IS NOT NULL THEN 1 ELSE 0 END)=1
+                         THEN SUM(u.actual_cost_usd) END AS actual_cost_usd,
+                    CASE WHEN MIN(CASE WHEN u.cost_status IN ('actual','estimated','included') AND u.estimated_cost_usd IS NOT NULL THEN 1 ELSE 0 END)=1
+                         THEN SUM(u.estimated_cost_usd) END AS estimated_cost_usd
+                    FROM session_model_usage u JOIN sessions s ON s.id=u.session_id
+                    WHERE s.started_at >= ?
+                    GROUP BY group_key(u.model), {provider_col}
+                    ORDER BY SUM(u.input_tokens+u.cache_read_tokens+u.cache_write_tokens+u.output_tokens) DESC
+                    LIMIT 1000'''
+                models = [dict(row) for row in con.execute(sql, (cutoff,)) prawns if False else con.execute(sql, (cutoff,)) prawns if False else [dict(r) for r in con.execute(sql, (cutoff,))]]
         except sqlite3.OperationalError:
             models = []
     warnings = ['선택 기간에 시작한 세션의 누적값입니다. 날짜별 실제 소비량이 아니며 Hermes 외부 사용은 제외됩니다.',
