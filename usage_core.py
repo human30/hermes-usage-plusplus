@@ -14,6 +14,7 @@ COUNTERS = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_t
 # and gateway wrappers are also collapsed onto the canonical model ID so
 # identical models are never split into multiple rows.
 GEMINI_EFFORT = re.compile(r'-(?:minimal|none|low|medium|high|xhigh|max|ultra|tiered)$')
+CLAUDE_EFFORT = re.compile(r'-(?:thinking|minimal|none|low|medium|high|xhigh|max|ultra|tiered)$')
 SNAPSHOT_SUFFIX = re.compile(r'-(?:(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])|20\d{6}|20\d{2}-\d{2}-\d{2}|\d{4})$')
 
 
@@ -29,6 +30,12 @@ def canonical_model(model):
     if 'gemini-' in name.lower():
         for _ in range(3):
             stripped = GEMINI_EFFORT.sub('', name)
+            if stripped == name:
+                break
+            name = stripped
+    if 'claude-' in name.lower():
+        for _ in range(3):
+            stripped = CLAUDE_EFFORT.sub('', name)
             if stripped == name:
                 break
             name = stripped

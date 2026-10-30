@@ -140,6 +140,7 @@ class CatalogTests(unittest.TestCase):
         from test_pricing_extra import deepseek_page, google_page
         p = self.module()
         p.refresh_prices(self.home, sources={'deepseek': deepseek_page(),
+            'anthropic': anthropic_page(name='Claude Opus 4.6'),
             'google': google_page(sections=[('gemini-3.8-flash', [
                 ('Input price', '$0.75'), ('Output price (including thinking tokens)', '$3.75'),
                 ('Context caching price', '$0.075')])])})
@@ -147,7 +148,10 @@ class CatalogTests(unittest.TestCase):
             ('opencodex', 'infron/deepseek-deepseek-v4.1-flash:free', 'deepseek', 'deepseek-flash'),
             ('custom', 'opencodex/infron/deepseek-deepseek-v4.1-flash:free', 'deepseek', 'deepseek-flash'),
             ('antigravity-subscription-directsdk', 'gemini-3.8-flash-low', 'google', 'gemini-3.8-flash'),
-            ('custom', 'google-antigravity/gemini-3.8-flash-high', 'google', 'gemini-3.8-flash')]:
+            ('custom', 'google-antigravity/gemini-3.8-flash-high', 'google', 'gemini-3.8-flash'),
+            ('custom', 'claude-opus-4-6-thinking', 'anthropic', 'claude-opus-4-6'),
+            ('agy-gw', 'claude-opus-4-6-thinking', 'anthropic', 'claude-opus-4-6'),
+            ('agy-gw', 'claude-opus-4-6-high', 'anthropic', 'claude-opus-4-6')]:
             with self.subTest(model=name):
                 entry = p.lookup_price(self.home, provider, name)
                 self.assertIsNotNone(entry)

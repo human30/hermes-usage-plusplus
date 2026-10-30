@@ -729,6 +729,8 @@ def _native_reference(rows, model):
             family = 'openai'
         elif name.startswith('gemini-'):
             suffix, family = '-' + effort + '$', 'google'
+        elif name.startswith('claude-'):
+            suffix, family = r'-(?:thinking|' + effort[3:] + '$', 'anthropic'
         else:
             suffix, family = r'(?!)', None
         for _ in range(3):

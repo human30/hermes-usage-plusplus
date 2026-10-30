@@ -130,7 +130,7 @@ class _Document(HTMLParser):
         attrs = dict(attrs)
         if tag in ('h3', 'h4', 'h5', 'h6'):
             self.heading = []
-        if tag == 'h4':
+        if tag in ('h4', 'h5'):
             # A price row only ever belongs to the nearest model heading.
             self.paragraph_label = None
         if tag == 'p':
@@ -181,7 +181,7 @@ class _Document(HTMLParser):
             label = _clean(''.join(self.heading))
             if tag == 'h3':
                 self.section = label
-            elif tag == 'h4':
+            elif tag in ('h4', 'h5'):
                 self.paragraph_label = label
             self.heading = None
         if tag == 'p' and self.paragraph is not None:

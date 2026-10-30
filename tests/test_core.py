@@ -38,6 +38,9 @@ class SummaryTests(unittest.TestCase):
         from usage_core import build_summary, canonical_model
         self.assertEqual(canonical_model('gemini-3.8-flash-high'), 'gemini-3.8-flash')
         self.assertEqual(canonical_model('gemini-3.8-flash-low'), 'gemini-3.8-flash')
+        self.assertEqual(canonical_model('claude-opus-4-6-thinking'), 'claude-opus-4-6')
+        self.assertEqual(canonical_model('claude-opus-5-5-high'), 'claude-opus-5-5')
+        self.assertEqual(canonical_model('claude-sonnet-5-5-low'), 'claude-sonnet-5-5')
         self.assertEqual(canonical_model('gemini-2.5-flash-lite'), 'gemini-2.5-flash-lite')
         self.assertEqual(canonical_model('gpt-6.1-sol'), 'gpt-6.1-sol')
         self.assertEqual(canonical_model(''), '')

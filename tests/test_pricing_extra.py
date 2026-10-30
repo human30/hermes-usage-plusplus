@@ -92,11 +92,11 @@ def google_page(sections=None, *, paid=GOOGLE_PAID):
     return body
 
 
-def hive_page(label='DeepSeek-V4.1-Flash-1017', discounted=True, labels=None, stray=None):
-    """Deploy/Hive pricing markup: h3 section, h4 model, then per-unit rows."""
+def hive_page(label='DeepSeek-V4.1-Flash-1017', discounted=True, labels=None, stray=None, tag='h4'):
+    """Deploy/Hive pricing markup: h3 section, h4/h5 model, then per-unit rows."""
     body = '<h3>Large Language Models</h3>'
     for name in (labels or (label, 'Z.AI GLM-5.3-Flash')):
-        body += '<div><h4>' + name + '</h4><span>Description</span>'
+        body += f'<div><{tag}>' + name + f'</{tag}><span>Description</span>'
         for unit, rate in [('Input', '1.25'), ('Output', '4.50'), ('Cache Read', '0.03')]:
             price = ('<span class="line-through">$99</span> ' if discounted else '') + '$' + rate
             body += '<p data-slot="typography">' + price + ' / 1M ' + unit + ' Tokens</p>'
@@ -192,10 +192,12 @@ class ExtraTests(unittest.TestCase):
 
     def test_hive_reports_unmapped_llm_labels_instead_of_dropping_them(self):
         p = self.module()
-        rows, stats = p.parse('thehive',
-                              hive_page(labels=('DeepSeek-V4.1-Flash-1017', 'DeployVLM')), 1000)
-        self.assertEqual([r['model'] for r in rows], ['deepseek-ai/deepseek-v4.1-flash-1017'])
-        self.assertEqual(stats, {'model_count': 2, 'skipped_count': 1, 'unmapped': ['DeployVLM']})
+        for tag in ('h4', 'h5'):
+            with self.subTest(tag=tag):
+                rows, stats = p.parse('thehive',
+                                      hive_page(labels=('DeepSeek-V4.1-Flash-1017', 'DeployVLM'), tag=tag), 1000)
+                self.assertEqual([r['model'] for r in rows], ['deepseek-ai/deepseek-v4.1-flash-1017'])
+                self.assertEqual(stats, {'model_count': 2, 'skipped_count': 1, 'unmapped': ['DeployVLM']})
 
 
     def test_google_standard_text_rates_scheduled_change_and_tiers(self):
