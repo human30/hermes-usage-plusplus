@@ -8,12 +8,12 @@ import time
 from typing import Any
 
 
-ANTIGRAVITY_ALIASES = {'antigravity-oauth', 'antigravity-pool', 'google-antigravity'}
+ANTIGRAVITY_ALIASES = {'antigravity-oauth', 'antigravity-pool', 'google-antigravity', 'agy-gw'}
 
 
-def fetch_one(provider):
+def fetch_one(provider, *, home=None):
     if provider in ANTIGRAVITY_ALIASES:
-        return fetch_antigravity_pool()
+        return fetch_antigravity_pool(home=home)
     from agent.account_usage import fetch_account_usage, build_nous_credits_snapshot, _fetch_portal_account
     if provider == 'nous':
         return snapshot_view(provider, build_nous_credits_snapshot(_fetch_portal_account(8)))
@@ -22,7 +22,7 @@ def fetch_one(provider):
     return snapshot_view(provider, fetch_account_usage(provider, read_only=True))
 
 
-def fetch_antigravity_pool() -> dict[str, Any]:
+def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
     """Read local agy-pool state.json (zero network, strictly read-only)."""
     import json
     from datetime import datetime, timezone
@@ -37,10 +37,25 @@ def fetch_antigravity_pool() -> dict[str, Any]:
         return unavailable('antigravity-oauth', 'error', f'풀 상태 파일 읽기 오류: {exc}')
 
     queue = data.get('queue', [])
-    current = data.get('current') or (queue[0] if queue else None)
     accounts_data = data.get('accounts', {})
     if not queue and not accounts_data:
         return unavailable('antigravity-oauth', 'unavailable', '풀에 등록된 계정이 없습니다.')
+
+    current = data.get('current')
+    if not current:
+        token_path = Path.home() / '.gemini' / 'antigravity-cli' / 'antigravity-oauth-token'
+        if token_path.is_file():
+            try:
+                with token_path.open('r', encoding='utf-8') as f:
+                    token_blob = json.load(f)
+                if isinstance(token_blob, dict):
+                    cand = token_blob.get('id_token_email') or token_blob.get('email')
+                    if cand and isinstance(cand, str):
+                        current = cand.strip()
+            except Exception:
+                pass
+    if not current:
+        current = queue[0] if queue else None
 
     def _extract_quota(model_entry):
         if not isinstance(model_entry, dict):
@@ -116,9 +131,10 @@ def fetch_antigravity_pool() -> dict[str, Any]:
 
     for family, short_name, weekly_names, model_names, model_detail in (
         ('Gemini', 'gemini-5h', ('gemini-weekly', 'gemini-1.5-pro-weekly'),
-         ('gemini-2.5-pro', 'gemini-2.5-flash'), 'Gemini 2.5 Pro / Flash'),
+         ('gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-3.8-flash-tiered', 'gemini-3-flash', 'gemini-3.5-flash-lite'), 'Gemini 2.5 Pro / Flash'),
         ('Claude', '3p-5h', ('3p-weekly',),
-         ('claude-sonnet-4-6', 'claude-opus-4-6-thinking'), 'Claude Sonnet / Opus'),
+         ('claude-sonnet-4-6', 'claude-opus-4-6-thinking', 'claude-sonnet-5-5-high', 'claude-sonnet-5-5-medium',
+          'claude-sonnet-5-5-low', 'claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-low'), 'Claude Sonnet / Opus'),
     ):
         has_short = append_window(f'{family} 5시간 한도 (현재 계정)',
                                   group_map.get(short_name), f'{short_name} Bucket')
@@ -150,8 +166,13 @@ def fetch_antigravity_pool() -> dict[str, Any]:
         acc_dict = acc if isinstance(acc, dict) else {}
         acc_api = acc_dict.get('apiQuota') if isinstance(acc_dict.get('apiQuota'), dict) else {}
         acc_models = acc_api.get('models') if isinstance(acc_api, dict) and isinstance(acc_api.get('models'), dict) else {}
-        g_entry = acc_models.get('gemini-2.5-pro') or acc_models.get('gemini-2.5-flash') if isinstance(acc_models, dict) else None
-        c_entry = acc_models.get('claude-sonnet-4-6') or acc_models.get('claude-opus-4-6-thinking') if isinstance(acc_models, dict) else None
+        g_entry = (acc_models.get('gemini-2.5-pro') or acc_models.get('gemini-2.5-flash')
+                   or acc_models.get('gemini-3.8-flash-tiered') or acc_models.get('gemini-3-flash')
+                   if isinstance(acc_models, dict) else None)
+        c_entry = (acc_models.get('claude-sonnet-4-6') or acc_models.get('claude-opus-4-6-thinking')
+                   or acc_models.get('claude-sonnet-5-5-high') or acc_models.get('claude-sonnet-5-5-medium')
+                   or acc_models.get('claude-sonnet-5-5-low') or acc_models.get('claude-opus-5-5-high')
+                   if isinstance(acc_models, dict) else None)
         g_rem, _ = _extract_quota(g_entry)
         c_rem, _ = _extract_quota(c_entry)
         g_str = f'{(g_rem * 100):.1f}%' if g_rem is not None else '미확인'
@@ -172,13 +193,16 @@ def fetch_antigravity_pool() -> dict[str, Any]:
     try:
         from usage_core import open_readonly
         from contextlib import closing
-        db_path = Path.home() / '.hermes' / 'state.db'
+        target_home = Path(home) if home is not None else Path.home() / '.hermes'
+        db_path = target_home / 'state.db'
+        if not db_path.is_file():
+            db_path = Path.home() / '.hermes' / 'state.db'
         if db_path.is_file():
             with closing(open_readonly(db_path)) as con:
                 row = con.execute('''
                     SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens)
                     FROM sessions
-                    WHERE billing_provider in ('antigravity-oauth', 'antigravity-pool', 'google-antigravity')
+                    WHERE billing_provider in ('antigravity-oauth', 'antigravity-pool', 'google-antigravity', 'agy-gw')
                       AND started_at >= ?
                 ''', (time.time() - 7 * 86400,)).fetchone()
                 if row and row[0]:
@@ -208,14 +232,15 @@ def fetch_antigravity_pool() -> dict[str, Any]:
     )
 
 
-def collect_accounts(providers, *, fetch=None, budget=22) -> dict[str, Any]:
+def collect_accounts(providers, *, home=None, fetch=None, budget=22) -> dict[str, Any]:
     from concurrent.futures import ThreadPoolExecutor, wait
     import contextvars
-    fetch = fetch or fetch_one
+    from functools import partial
+    fetch_func = fetch or (partial(fetch_one, home=home) if home is not None else fetch_one)
     normalized = {('antigravity-oauth' if str(p) in ANTIGRAVITY_ALIASES else str(p)) for p in providers if p}
     names = sorted(normalized)[:64]
     executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix='usage-account')
-    futures = {executor.submit(contextvars.copy_context().run, fetch, name): name for name in names}
+    futures = {executor.submit(contextvars.copy_context().run, fetch_func, name): name for name in names}
     done, pending = wait(futures, timeout=budget)
     result = {}
     for future in done:

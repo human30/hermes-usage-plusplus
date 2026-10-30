@@ -148,5 +148,63 @@ class AccountsTests(unittest.TestCase):
             self.assertEqual(windows[label]['used_percent'], 100 - remaining)
             self.assertEqual(windows[label]['reset_at'], reset)
 
+    def test_active_identity_reads_cli_token_file_fallback(self):
+        import accounts
+        import json
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            state = home / '.local/state/agy-pool/state.json'
+            state.parent.mkdir(parents=True)
+            state.write_text(json.dumps({
+                'queue': ['q1@example.com', 'q2@example.com'],
+                'accounts': {
+                    'q1@example.com': {'apiQuota': {'models': {'gemini-2.5-pro': {'remainingFraction': 1.0}}}},
+                    'q2@example.com': {'apiQuota': {'models': {'gemini-2.5-pro': {'remainingFraction': 0.42}}}},
+                }
+            }))
+            token = home / '.gemini/antigravity-cli/antigravity-oauth-token'
+            token.parent.mkdir(parents=True)
+            token.write_text(json.dumps({'id_token_email': 'q2@example.com'}))
+            with patch('pathlib.Path.home', return_value=home):
+                res = accounts.fetch_one('antigravity-oauth')
+                self.assertEqual(res['status'], 'ok')
+                details = res.get('details') or []
+                self.assertTrue(any('q2@ex*** [Active]' in str(d) for d in details))
+                windows = res.get('windows') or []
+                self.assertTrue(len(windows) > 0)
+                first_window = windows[0]
+                assert isinstance(first_window, dict)
+                self.assertEqual(first_window.get('remaining_percent'), 42.0)
+
+    def test_local_usage_queries_specified_profile_state_db(self):
+        import accounts
+        import json
+        import sqlite3
+        import tempfile
+        import time
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            profile_dir = home / '.hermes/profiles/testprof'
+            profile_dir.mkdir(parents=True)
+            db_path = profile_dir / 'state.db'
+            con = sqlite3.connect(db_path)
+            con.execute('CREATE TABLE sessions(id TEXT, started_at REAL, billing_provider TEXT, input_tokens INTEGER, output_tokens INTEGER)')
+            con.execute('INSERT INTO sessions VALUES (?, ?, ?, ?, ?)', ('s1', time.time() - 3600, 'agy-gw', 500, 50))
+            con.commit()
+            con.close()
+
+            state = home / '.local/state/agy-pool/state.json'
+            state.parent.mkdir(parents=True)
+            state.write_text(json.dumps({'queue': ['q@example.com'], 'accounts': {'q@example.com': {}}}))
+
+            with patch('pathlib.Path.home', return_value=home):
+                res = accounts.fetch_one('antigravity-oauth', home=profile_dir)
+                self.assertEqual(res['status'], 'ok')
+                details = res.get('details') or []
+                self.assertTrue(any('호출 1회 · 입력 500 tokens · 출력 50 tokens' in str(d) for d in details))
+
 
 if __name__ == '__main__': unittest.main()

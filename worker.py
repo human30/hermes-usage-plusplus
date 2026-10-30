@@ -60,7 +60,7 @@ def accounts(home):
             providers.update(row[0] for row in con.execute('SELECT DISTINCT billing_provider FROM session_model_usage LIMIT 64') if row[0])
     except Exception:
         pass  # Existing account adapters remain useful without a session database.
-    return collect_accounts(providers)
+    return collect_accounts(providers, home=home)
 
 
 def main():

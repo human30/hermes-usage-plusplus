@@ -13,7 +13,7 @@ COUNTERS = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_t
 # (gemini-3.8-flash, -low, -high). Snapshot checkpoints (-1017, -0125, -20241022)
 # and gateway wrappers are also collapsed onto the canonical model ID so
 # identical models are never split into multiple rows.
-GEMINI_EFFORT = re.compile(r'-(?:minimal|none|low|medium|high|xhigh|max|ultra)$')
+GEMINI_EFFORT = re.compile(r'-(?:minimal|none|low|medium|high|xhigh|max|ultra|tiered)$')
 SNAPSHOT_SUFFIX = re.compile(r'-(?:(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])|20\d{6}|20\d{2}-\d{2}-\d{2}|\d{4})$')
 
 

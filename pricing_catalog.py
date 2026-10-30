@@ -723,7 +723,7 @@ def _native_reference(rows, model):
     adjustments = []
     if not matches:
         standard = name
-        effort = r'(?:minimal|none|low|medium|high|xhigh|max|ultra)'
+        effort = r'(?:minimal|none|low|medium|high|xhigh|max|ultra|tiered)'
         if name.startswith('gpt-'):
             suffix = r'(?:--?fast|-[1-9][0-9]*(?:k|m)|-' + effort + r')$'
             family = 'openai'
