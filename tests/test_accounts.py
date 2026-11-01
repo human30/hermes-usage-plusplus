@@ -207,4 +207,27 @@ class AccountsTests(unittest.TestCase):
                 self.assertTrue(any('호출 1회 · 입력 500 tokens · 출력 50 tokens' in str(d) for d in details))
 
 
+    def test_pool_accounts_details_show_both_5h_and_weekly_quotas(self):
+        result = self.pool_view({
+            'apiQuota': {'models': {'gemini-2.5-pro': {'remainingFraction': 0.99}}},
+            'groups': [
+                {'name': 'Gemini Models', 'buckets': [
+                    {'id': 'gemini-5h', 'remaining_fraction': 0.8},
+                    {'id': 'gemini-weekly', 'remaining_fraction': 0.2},
+                ]},
+                {'name': 'Claude and GPT models', 'buckets': [
+                    {'id': '3p-5h', 'remaining_fraction': 0.7},
+                    {'id': '3p-weekly', 'remaining_fraction': 0.1},
+                ]},
+            ],
+        })
+        self.assertEqual(result['status'], 'ok')
+        details = result.get('details') or []
+        acc_line = [d for d in details if 'fixture [Active]' in d]
+        self.assertTrue(len(acc_line) == 1)
+        line = acc_line[0]
+        self.assertIn('Gemini [5시간 80.0% · 주간 20.0%]', line)
+        self.assertIn('Claude [5시간 70.0% · 주간 10.0%]', line)
+
+
 if __name__ == '__main__': unittest.main()

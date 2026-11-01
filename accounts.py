@@ -90,32 +90,52 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
         models = {}
 
     # Only exact, named window groups establish a duration. Model fractions do not.
-    group_map = {}
-    groups = active_acc.get('groups')
-    if isinstance(groups, list):
-        for group in groups:
-            if not isinstance(group, dict) or not isinstance(group.get('name'), str):
-                continue
-            buckets = group.get('buckets')
-            # Native groups contain multiple windows, identified by bucket ID,
-            # often weekly BEFORE 5h. Never infer a period from array order.
-            if not isinstance(buckets, list):
-                continue
-            for bucket in buckets:
-                if not isinstance(bucket, dict):
+    def _extract_account_group_map(account_data):
+        target_map = {}
+        if not isinstance(account_data, dict):
+            return target_map
+        acc_groups = account_data.get('groups')
+        if isinstance(acc_groups, list):
+            for group in acc_groups:
+                if not isinstance(group, dict) or not isinstance(group.get('name'), str):
                     continue
-                bucket_id = bucket.get('id')
-                if isinstance(bucket_id, str):
-                    group_map[bucket_id] = bucket
-                elif len(buckets) == 1:
-                    # Older agy-gw model/named groups have one anonymous bucket.
-                    group_map[group['name']] = bucket
-    native_quota = active_acc.get('nativeQuota')
-    native_groups = native_quota.get('groups') if isinstance(native_quota, dict) else None
-    if isinstance(native_groups, dict):
-        for name, entry in native_groups.items():
-            if _extract_quota(entry)[0] is not None:
-                group_map[name] = entry
+                g_name = group.get('name', '')
+                buckets = group.get('buckets')
+                # Native groups contain multiple windows, identified by bucket ID,
+                # often weekly BEFORE 5h. Never infer a period from array order.
+                if not isinstance(buckets, list):
+                    continue
+                for bucket in buckets:
+                    if not isinstance(bucket, dict):
+                        continue
+                    bucket_id = bucket.get('id')
+                    bucket_win = bucket.get('window')
+                    bucket_nm = bucket.get('name')
+                    bucket_str = bucket_nm if isinstance(bucket_nm, str) else ''
+                    if isinstance(bucket_id, str):
+                        target_map[bucket_id] = bucket
+                    elif bucket_win == '5h' or 'Five Hour' in bucket_str or '5-hour' in bucket_str:
+                        if 'Gemini' in g_name:
+                            target_map.setdefault('gemini-5h', bucket)
+                        elif 'Claude' in g_name or '3p' in g_name:
+                            target_map.setdefault('3p-5h', bucket)
+                    elif bucket_win == 'weekly' or 'Weekly' in bucket_str:
+                        if 'Gemini' in g_name:
+                            target_map.setdefault('gemini-weekly', bucket)
+                        elif 'Claude' in g_name or '3p' in g_name:
+                            target_map.setdefault('3p-weekly', bucket)
+                    elif len(buckets) == 1:
+                        # Older agy-gw model/named groups have one anonymous bucket.
+                        target_map[g_name] = bucket
+        native_quota_data = account_data.get('nativeQuota')
+        native_groups_data = native_quota_data.get('groups') if isinstance(native_quota_data, dict) else None
+        if isinstance(native_groups_data, dict):
+            for name, entry in native_groups_data.items():
+                if _extract_quota(entry)[0] is not None:
+                    target_map[name] = entry
+        return target_map
+
+    group_map = _extract_account_group_map(active_acc)
 
     windows = []
 
@@ -164,26 +184,67 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
         is_act = (email == current)
         acc = accounts_data.get(email) if isinstance(accounts_data, dict) else {}
         acc_dict = acc if isinstance(acc, dict) else {}
+        acc_gm = _extract_account_group_map(acc_dict)
         acc_api = acc_dict.get('apiQuota') if isinstance(acc_dict.get('apiQuota'), dict) else {}
         acc_models = acc_api.get('models') if isinstance(acc_api, dict) and isinstance(acc_api.get('models'), dict) else {}
+        if not isinstance(acc_models, dict):
+            acc_models = {}
+
+        # 1) Gemini: 5h bucket, weekly bucket, and fallback model
+        g_5h_e = acc_gm.get('gemini-5h')
+        g_wk_e = acc_gm.get('gemini-weekly') or acc_gm.get('gemini-1.5-pro-weekly')
         g_entry = (acc_models.get('gemini-2.5-pro') or acc_models.get('gemini-2.5-flash')
                    or acc_models.get('gemini-3.8-flash-tiered') or acc_models.get('gemini-3-flash')
-                   if isinstance(acc_models, dict) else None)
+                   or acc_gm.get('gemini-2.5-pro') or acc_gm.get('gemini-2.5-flash')
+                   or acc_gm.get('gemini-3.8-flash-tiered') or acc_gm.get('gemini-3-flash'))
+
+        # 2) Claude: 5h bucket, weekly bucket, and fallback model
+        c_5h_e = acc_gm.get('3p-5h')
+        c_wk_e = acc_gm.get('3p-weekly')
         c_entry = (acc_models.get('claude-sonnet-4-6') or acc_models.get('claude-opus-4-6-thinking')
                    or acc_models.get('claude-sonnet-5-5-high') or acc_models.get('claude-sonnet-5-5-medium')
                    or acc_models.get('claude-sonnet-5-5-low') or acc_models.get('claude-opus-5-5-high')
-                   if isinstance(acc_models, dict) else None)
-        g_rem, _ = _extract_quota(g_entry)
-        c_rem, _ = _extract_quota(c_entry)
-        g_str = f'{(g_rem * 100):.1f}%' if g_rem is not None else '미확인'
-        c_str = f'{(c_rem * 100):.1f}%' if c_rem is not None else '미확인'
+                   or acc_gm.get('claude-sonnet-4-6') or acc_gm.get('claude-opus-4-6-thinking')
+                   or acc_gm.get('claude-sonnet-5-5-high') or acc_gm.get('claude-opus-5-5-high'))
+
+        # 3) Argon WTU
+        a_wk_e = acc_gm.get('gemini-argon-wtu-weekly')
+        a_entry = (acc_models.get('gemini-4-argon-high') or acc_models.get('gemini-4-argon-medium')
+                   or acc_models.get('gemini-4-argon-low') or acc_gm.get('gemini-4-argon-high')
+                   or acc_gm.get('gemini-4-argon-medium') or acc_gm.get('gemini-4-argon-low'))
+
+        def _fmt_quota(h5_e, wk_e, mod_e):
+            h5_r, _ = _extract_quota(h5_e)
+            wk_r, _ = _extract_quota(wk_e)
+            mod_r, _ = _extract_quota(mod_e)
+            if h5_r is not None and wk_r is not None:
+                return f'5시간 {(h5_r * 100):.1f}% · 주간 {(wk_r * 100):.1f}%'
+            if h5_r is not None:
+                return f'5시간 {(h5_r * 100):.1f}% · 주간 미확인'
+            if wk_r is not None:
+                return f'5시간 미확인 · 주간 {(wk_r * 100):.1f}%'
+            if mod_r is not None:
+                return f'{(mod_r * 100):.1f}% (기간 미확인)'
+            return '미확인'
+
+        g_str = _fmt_quota(g_5h_e, g_wk_e, g_entry)
+        c_str = _fmt_quota(c_5h_e, c_wk_e, c_entry)
+
+        argon_part = ''
+        a_wk_r, _ = _extract_quota(a_wk_e)
+        a_mod_r, _ = _extract_quota(a_entry)
+        if a_wk_r is not None:
+            argon_part = f' · Argon 주간 {(a_wk_r * 100):.1f}%'
+        elif a_mod_r is not None:
+            argon_part = f' · Argon {(a_mod_r * 100):.1f}%'
+
         act_tag = ' [Active]' if is_act else ''
         if '@' in email:
             local_part, _, domain_part = email.partition('@')
             masked_id = f'{local_part}@{domain_part[:2]}***'
         else:
             masked_id = email
-        details.append(safe_text(f'{masked_id}{act_tag} · Gemini {g_str} · Claude {c_str}'))
+        details.append(safe_text(f'{masked_id}{act_tag} · Gemini [{g_str}] · Claude [{c_str}]{argon_part}'))
 
     interval_min = q.get('intervalMinutes')
     if interval_min is not None:
