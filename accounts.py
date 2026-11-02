@@ -149,6 +149,17 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
                             scope=scope, detail=detail))
         return True
 
+    # Determine measurement base timestamp for fallback window duration classification
+    base_time = None
+    last_scan = q.get('lastAttemptAt')
+    if isinstance(last_scan, str):
+        try:
+            base_time = datetime.fromisoformat(last_scan.replace('Z', '+00:00'))
+        except Exception:
+            pass
+    if base_time is None:
+        base_time = datetime.now(timezone.utc)
+
     for family, short_name, weekly_names, model_names, model_detail in (
         ('Gemini', 'gemini-5h', ('gemini-weekly', 'gemini-1.5-pro-weekly'),
          ('gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-3.8-flash-tiered', 'gemini-3-flash', 'gemini-3.5-flash-lite'), 'Gemini 2.5 Pro / Flash'),
@@ -156,20 +167,61 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
          ('claude-sonnet-4-6', 'claude-opus-4-6-thinking', 'claude-sonnet-5-5-high', 'claude-sonnet-5-5-medium',
           'claude-sonnet-5-5-low', 'claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-low'), 'Claude Sonnet / Opus'),
     ):
-        has_short = append_window(f'{family} 5시간 한도 (현재 계정)',
-                                  group_map.get(short_name), f'{short_name} Bucket')
-        if not has_short:
+        h5_entry = group_map.get(short_name)
+        h5_detail = f'{short_name} Bucket'
+        wk_entry = None
+        wk_detail = None
+        for name in weekly_names:
+            if group_map.get(name):
+                wk_entry = group_map.get(name)
+                wk_detail = f'{name} Bucket'
+                break
+
+        # Fallback to model resetTime if bucket is missing from direct API measurement
+        if h5_entry is None or wk_entry is None:
+            for name in model_names:
+                entry = models.get(name)
+                if _extract_quota(entry)[0] is None:
+                    entry = group_map.get(name)
+                rem, r_str = _extract_quota(entry)
+                if rem is not None:
+                    diff_h = None
+                    if r_str and base_time:
+                        try:
+                            rdt = datetime.fromisoformat(r_str.replace('Z', '+00:00'))
+                            diff_h = (rdt - base_time).total_seconds() / 3600.0
+                        except Exception:
+                            pass
+                    if diff_h is not None and 0 <= diff_h <= 6.5:
+                        if h5_entry is None:
+                            h5_entry = entry
+                            h5_detail = f'{model_detail}'
+                    elif diff_h is not None and diff_h > 6.5:
+                        if wk_entry is None:
+                            wk_entry = entry
+                            wk_detail = f'{model_detail}'
+
+        has_short = append_window(f'{family} 5시간 한도 (현재 계정)', h5_entry, h5_detail)
+        has_weekly = append_window(f'{family} 주간 한도 (현재 계정)', wk_entry, wk_detail)
+        if not has_short and not has_weekly:
             for name in model_names:
                 entry = models.get(name)
                 if _extract_quota(entry)[0] is None:
                     entry = group_map.get(name)
                 if append_window(f'{family} 모델 쿼터 (기간 미확인)', entry, model_detail, 'model'):
                     break
-        for name in weekly_names:
-            if append_window(f'{family} 주간 한도 (현재 계정)', group_map.get(name), f'{name} Bucket'):
+
+    # Argon
+    a_entry = group_map.get('gemini-argon-wtu-weekly')
+    a_detail = 'Gemini Argon WTU'
+    if a_entry is None:
+        for name in ('gemini-4-argon-high', 'gemini-4-argon-medium', 'gemini-4-argon-low'):
+            entry = models.get(name) or group_map.get(name)
+            if _extract_quota(entry)[0] is not None:
+                a_entry = entry
+                a_detail = 'Gemini Argon WTU'
                 break
-    append_window('Argon 주간 한도 (현재 계정)', group_map.get('gemini-argon-wtu-weekly'),
-                  'Gemini Argon WTU')
+    append_window('Argon 주간 한도 (현재 계정)', a_entry, a_detail)
 
     if current and '@' in current:
         c_local, _, c_dom = current.partition('@')
