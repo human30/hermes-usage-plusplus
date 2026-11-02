@@ -101,14 +101,35 @@ def api_value(row, entry):
     return float(amount) if amount.is_finite() and amount >= 0 else None
 
 
+def collect_state_homes(home: Path) -> list[Path]:
+    """Collect the given home and any peer profile homes containing state.db."""
+    target = Path(home).resolve()
+    homes = [target] if (target / 'state.db').is_file() else []
+    base = None
+    if target.parent.name == 'profiles':
+        base = target.parent.parent
+    elif (target / 'profiles').is_dir():
+        base = target
+    if base and base.is_dir():
+        candidates = [base]
+        prof_dir = base / 'profiles'
+        if prof_dir.is_dir():
+            candidates.extend(sorted(p for p in prof_dir.iterdir() if p.is_dir()))
+        for c in candidates:
+            if (c / 'state.db').is_file() and c.resolve() not in [h.resolve() for h in homes]:
+                homes.append(c)
+    return homes
+
+
 def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, native_price_lookup=None) -> dict[str, Any]:
     now = time.time() if now is None else now
     days = max(1, min(365, int(days)))
     cutoff = now - days * 86400
     sums = ','.join(f'SUM(u.{key}) AS {key}' for key in COUNTERS)
-    db_path = home / 'state.db'
+    homes = collect_state_homes(home)
     models = []
-    if db_path.is_file():
+    if len(homes) == 1:
+        db_path = homes[0] / 'state.db'
         try:
             with closing(open_readonly(db_path)) as con:
                 con.create_function('canonical_model', 1, canonical_model, deterministic=True)
@@ -142,7 +163,60 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
                 models = [dict(row) for row in con.execute(sql, (cutoff,))]
         except sqlite3.OperationalError:
             models = []
-    warnings = ['선택 기간에 시작한 세션의 누적값입니다. 날짜별 실제 소비량이 아니며 Hermes 외부 사용은 제외됩니다.',
+    elif len(homes) > 1:
+        try:
+            with closing(sqlite3.connect('file::memory:?mode=memory&cache=shared', uri=True)) as con:
+                con.create_function('canonical_model', 1, canonical_model, deterministic=True)
+                con.create_function('group_key', 1, group_key, deterministic=True)
+                con.row_factory = sqlite3.Row
+                con.execute('PRAGMA query_only=ON')
+                attached_count = 0
+                subqueries = []
+                for h in homes:
+                    db_path = h / 'state.db'
+                    alias = f'prof_{attached_count}'
+                    try:
+                        con.execute(f'ATTACH DATABASE ? AS {alias}', (db_path.resolve().as_uri() + '?mode=ro',))
+                        cols = {r[1] for r in con.execute(f'PRAGMA {alias}.table_info(sessions)').fetchall()}
+                        if 'billing_provider' in cols:
+                            p_col = f"COALESCE(NULLIF(TRIM(u.billing_provider), ''), NULLIF(TRIM(s.billing_provider), ''), '')"
+                        elif 'model_provider' in cols:
+                            p_col = f"COALESCE(NULLIF(TRIM(u.billing_provider), ''), NULLIF(TRIM(s.model_provider), ''), '')"
+                        else:
+                            p_col = "COALESCE(u.billing_provider, '')"
+                        subqueries.append(f'''SELECT u.model, {p_col} AS provider, u.billing_mode,
+                                                     ('{alias}:' || u.session_id) AS session_id,
+                                                     u.api_call_count, u.task, u.cost_status,
+                                                     u.actual_cost_usd, u.estimated_cost_usd,
+                                                     {','.join(f'u.{k}' for k in COUNTERS)}
+                                              FROM {alias}.session_model_usage u JOIN {alias}.sessions s ON s.id=u.session_id
+                                              WHERE s.started_at >= {cutoff}''')
+                        attached_count += 1
+                    except (sqlite3.OperationalError, sqlite3.DatabaseError):
+                        continue
+                if subqueries:
+                    sql = f'''SELECT COALESCE(MAX(CASE WHEN canonical_model(u.model)=u.model THEN u.model END),
+                                    canonical_model(MAX(u.model))) AS model,
+                                u.provider,
+                                CASE WHEN COUNT(DISTINCT NULLIF(TRIM(u.billing_mode), ''))=0 THEN ''
+                                     ELSE GROUP_CONCAT(DISTINCT NULLIF(TRIM(u.billing_mode), '')) END AS billing_mode,
+                                GROUP_CONCAT(u.model, char(31)) AS model_variants,
+                                {sums}, SUM(u.api_call_count) AS api_calls,
+                                SUM(CASE WHEN u.task='' THEN u.api_call_count ELSE 0 END) AS main_calls,
+                                SUM(CASE WHEN u.task!='' THEN u.api_call_count ELSE 0 END) AS aux_calls,
+                                COUNT(DISTINCT u.session_id) AS sessions,
+                                CASE WHEN MIN(CASE WHEN u.cost_status='actual' AND u.actual_cost_usd IS NOT NULL THEN 1 ELSE 0 END)=1
+                                     THEN SUM(u.actual_cost_usd) END AS actual_cost_usd,
+                                CASE WHEN MIN(CASE WHEN u.cost_status IN ('actual','estimated','included') AND u.estimated_cost_usd IS NOT NULL THEN 1 ELSE 0 END)=1
+                                     THEN SUM(u.estimated_cost_usd) END AS estimated_cost_usd
+                                FROM ({" UNION ALL ".join(subqueries)}) u
+                                GROUP BY group_key(u.model), u.provider
+                                ORDER BY SUM(u.input_tokens+u.cache_read_tokens+u.cache_write_tokens+u.output_tokens) DESC
+                                LIMIT 1000'''
+                    models = [dict(row) for row in con.execute(sql)]
+        except sqlite3.OperationalError:
+            models = []
+    warnings = ['선택 기간에 시작한 세션의 누적값입니다 (모든 로컬 프로필 통합 집계). Hermes 외부 사용은 제외됩니다.',
                 'API 환산액은 실제 청구액이 아닙니다. 캐시 필드가 없는 과거 기록은 0%로 단정하지 않습니다.']
     warnings.append('API 환산액: 공식 가격표의 기본 구간 단가 기준. long-context·fast/batch 요율과 과거 가격 변경은 반영하지 않은 참고 추정액입니다.')
     lookup = price_lookup or reference_price

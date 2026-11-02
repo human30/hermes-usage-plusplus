@@ -52,26 +52,54 @@ def save_record(home: Path, record):
 
 
 def read_timing(home: Path, cutoff):
-    path = home / 'cache' / 'usage-plus' / 'metrics.db'
-    state_path = home / 'state.db'
-    if not path.exists() or not state_path.is_file():
+    from usage_core import canonical_model, collect_state_homes
+    homes = collect_state_homes(home)
+    if not homes:
         return {}
-    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=1.0)) as con:
-        con.row_factory = sqlite3.Row
+    results = {}
+    for h in homes:
+        path = h / 'cache' / 'usage-plus' / 'metrics.db'
+        state_path = h / 'state.db'
+        if not path.exists() or not state_path.is_file():
+            continue
         try:
-            con.execute('ATTACH DATABASE ? AS history', (state_path.resolve().as_uri() + '?mode=ro',))
-        except sqlite3.OperationalError:
-            return {}
-        con.execute('PRAGMA query_only=ON')
-        deadline = time.monotonic() + 2
-        con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
-        from usage_core import canonical_model
-        con.create_function('canonical_model', 1, canonical_model, deterministic=True)
-        rows = con.execute('''SELECT t.provider,lower(canonical_model(t.model)) AS model,COUNT(*) AS timing_samples,
-            SUM(t.output_tokens)/SUM(t.duration) AS avg_tps,AVG(t.duration) AS avg_latency_s
-            FROM timing t JOIN history.sessions s ON s.id=t.session_id
-            WHERE s.started_at>=? GROUP BY t.provider,lower(canonical_model(t.model))''', (cutoff,)).fetchall()
-        return {(r['provider'], r['model']): dict(r, timing_scope='provider_model') for r in rows}
+            with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=1.0)) as con:
+                con.row_factory = sqlite3.Row
+                con.execute('ATTACH DATABASE ? AS history', (state_path.resolve().as_uri() + '?mode=ro',))
+                con.execute('PRAGMA query_only=ON')
+                deadline = time.monotonic() + 2
+                con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+                con.create_function('canonical_model', 1, canonical_model, deterministic=True)
+                rows = con.execute('''SELECT t.provider, lower(canonical_model(t.model)) AS model,
+                                             COUNT(*) AS timing_samples,
+                                             SUM(t.output_tokens) AS sum_out,
+                                             SUM(t.duration) AS sum_dur
+                                      FROM timing t JOIN history.sessions s ON s.id=t.session_id
+                                      WHERE s.started_at >= ?
+                                      GROUP BY t.provider, lower(canonical_model(t.model))''', (cutoff,)).fetchall()
+                for r in rows:
+                    key = (r['provider'], r['model'])
+                    if key not in results:
+                        results[key] = {'provider': r['provider'], 'model': r['model'], 'timing_samples': 0, 'sum_out': 0.0, 'sum_dur': 0.0}
+                    results[key]['timing_samples'] += int(r['timing_samples'])
+                    results[key]['sum_out'] += float(r['sum_out'] or 0.0)
+                    results[key]['sum_dur'] += float(r['sum_dur'] or 0.0)
+        except (sqlite3.OperationalError, sqlite3.DatabaseError):
+            continue
+    final = {}
+    for key, data in results.items():
+        dur = data['sum_dur']
+        avg_tps = (data['sum_out'] / dur) if dur > 0 else None
+        avg_lat = (dur / data['timing_samples']) if data['timing_samples'] > 0 else None
+        final[key] = {
+            'provider': data['provider'],
+            'model': data['model'],
+            'timing_samples': data['timing_samples'],
+            'avg_tps': avg_tps,
+            'avg_latency_s': avg_lat,
+            'timing_scope': 'provider_model'
+        }
+    return final
 
 
 def _drain():

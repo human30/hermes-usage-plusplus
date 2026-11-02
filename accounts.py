@@ -304,23 +304,31 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
 
     # Local 7-day session usage for Google/antigravity account if state.db exists
     try:
-        from usage_core import open_readonly
+        from usage_core import open_readonly, collect_state_homes
         from contextlib import closing
         target_home = Path(home) if home is not None else Path.home() / '.hermes'
-        db_path = target_home / 'state.db'
-        if not db_path.is_file():
-            db_path = Path.home() / '.hermes' / 'state.db'
-        if db_path.is_file():
-            with closing(open_readonly(db_path)) as con:
-                row = con.execute('''
-                    SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens)
-                    FROM sessions
-                    WHERE billing_provider in ('antigravity-oauth', 'antigravity-pool', 'google-antigravity', 'agy-gw')
-                      AND started_at >= ?
-                ''', (time.time() - 7 * 86400,)).fetchone()
-                if row and row[0]:
-                    c_cnt, in_t, out_t = row[0] or 0, row[1] or 0, row[2] or 0
-                    details.append(safe_text(f'로컬 최근 7일 사용: 호출 {c_cnt}회 · 입력 {in_t:,} tokens · 출력 {out_t:,} tokens'))
+        state_homes = collect_state_homes(target_home)
+        tot_cnt, tot_in, tot_out = 0, 0, 0
+        cutoff_7d = time.time() - 7 * 86400
+        for sh in state_homes:
+            db_path = sh / 'state.db'
+            if db_path.is_file():
+                try:
+                    with closing(open_readonly(db_path)) as con:
+                        row = con.execute('''
+                            SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens)
+                            FROM sessions
+                            WHERE billing_provider in ('antigravity-oauth', 'antigravity-pool', 'google-antigravity', 'agy-gw')
+                              AND started_at >= ?
+                        ''', (cutoff_7d,)).fetchone()
+                        if row and row[0]:
+                            tot_cnt += int(row[0] or 0)
+                            tot_in += int(row[1] or 0)
+                            tot_out += int(row[2] or 0)
+                except Exception:
+                    pass
+        if tot_cnt:
+            details.append(safe_text(f'로컬 최근 7일 사용: 호출 {tot_cnt}회 · 입력 {tot_in:,} tokens · 출력 {tot_out:,} tokens'))
     except Exception:
         pass
 
