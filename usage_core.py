@@ -242,11 +242,18 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
             value = api_value(row, native)
             if value is not None:
                 entry, row['api_value_usd'] = native, value
+        if row['api_value_usd'] is None:
+            ref = reference_price(row['provider'], row['model'])
+            value = api_value(row, ref)
+            if value is not None:
+                entry, row['api_value_usd'] = ref, value
+                row['pricing_basis'] = 'native_reference'
         if entry:
             row['pricing_source'] = entry.source
-            row['pricing_version'] = entry.pricing_version
+            row['pricing_version'] = getattr(entry, 'pricing_version', None)
             row['pricing_source_url'] = getattr(entry, 'source_url', None)
-            row['pricing_basis'] = getattr(entry, 'pricing_basis', 'route')
+            if not row.get('pricing_basis'):
+                row['pricing_basis'] = getattr(entry, 'pricing_basis', 'route')
             row['pricing_provider'] = getattr(entry, 'provider', None)
             row['pricing_model'] = getattr(entry, 'model', None)
             row['pricing_reference_adjustments'] = list(getattr(entry, 'reference_adjustments', []))
