@@ -201,28 +201,6 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
                             wk_entry = entry
                             wk_detail = f'{model_detail}'
 
-        # If weekly bucket is not explicitly reported for active account, check pool-wide weekly window or 100% full
-        if wk_entry is None:
-            for em, a_data in (accounts_data or {}).items():
-                a_q = a_data.get('apiQuota', {}) if isinstance(a_data, dict) else {}
-                a_models = a_q.get('models', {}) if isinstance(a_q, dict) else {}
-                a_last = a_q.get('lastAttemptAt')
-                a_bt = datetime.fromisoformat(a_last.replace('Z', '+00:00')) if a_last else base_time
-                for name in model_names:
-                    cand_e = a_models.get(name)
-                    c_rem, c_rt = _extract_quota(cand_e)
-                    if c_rem is not None and c_rt:
-                        try:
-                            c_dt = datetime.fromisoformat(c_rt.replace('Z', '+00:00'))
-                            if (c_dt - a_bt).total_seconds() / 3600.0 > 6.5:
-                                wk_entry = cand_e
-                                wk_detail = f'{model_detail} (풀 주간 윈도우)'
-                                break
-                        except Exception:
-                            pass
-                if wk_entry is not None:
-                    break
-
         has_short = append_window(f'{family} 5시간 한도 (현재 계정)', h5_entry, h5_detail)
         has_weekly = append_window(f'{family} 주간 한도 (현재 계정)', wk_entry, wk_detail)
         if not has_short and not has_weekly:
@@ -259,10 +237,19 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
         acc = accounts_data.get(email) if isinstance(accounts_data, dict) else {}
         acc_dict = acc if isinstance(acc, dict) else {}
         acc_gm = _extract_account_group_map(acc_dict)
-        acc_api = acc_dict.get('apiQuota') if isinstance(acc_dict.get('apiQuota'), dict) else {}
-        acc_models = acc_api.get('models') if isinstance(acc_api, dict) and isinstance(acc_api.get('models'), dict) else {}
-        if not isinstance(acc_models, dict):
-            acc_models = {}
+        raw_api = acc_dict.get('apiQuota')
+        acc_api = raw_api if isinstance(raw_api, dict) else {}
+        raw_models = acc_api.get('models')
+        acc_models = raw_models if isinstance(raw_models, dict) else {}
+        acc_scan = acc_api.get('lastAttemptAt')
+        acc_base_time = None
+        if isinstance(acc_scan, str):
+            try:
+                acc_base_time = datetime.fromisoformat(acc_scan.replace('Z', '+00:00'))
+            except Exception:
+                pass
+        if acc_base_time is None:
+            acc_base_time = base_time
 
         # 1) Gemini: 5h bucket, weekly bucket, and fallback model
         g_5h_e = acc_gm.get('gemini-5h')
@@ -291,25 +278,26 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
             h5_r, _ = _extract_quota(h5_e)
             wk_r, _ = _extract_quota(wk_e)
             mod_r, mod_reset = _extract_quota(mod_e)
-            if h5_r is None and mod_r is not None and mod_reset and base_time:
-                try:
-                    rdt = datetime.fromisoformat(mod_reset.replace('Z', '+00:00'))
-                    diff_h = (rdt - base_time).total_seconds() / 3600.0
-                    if 0 <= diff_h <= 6.5:
-                        h5_r = mod_r
-                    elif diff_h > 6.5:
-                        wk_r = mod_r
-                except Exception:
-                    pass
+            if h5_r is None or wk_r is None:
+                if mod_r is not None and mod_reset and acc_base_time:
+                    try:
+                        rdt = datetime.fromisoformat(mod_reset.replace('Z', '+00:00'))
+                        diff_h = (rdt - acc_base_time).total_seconds() / 3600.0
+                        if 0 <= diff_h <= 6.5:
+                            if h5_r is None: h5_r = mod_r
+                        elif diff_h > 6.5:
+                            if wk_r is None: wk_r = mod_r
+                    except Exception:
+                        pass
+                elif mod_r is not None and h5_r is None and wk_r is None:
+                    h5_r = mod_r
             if h5_r is not None and wk_r is not None:
                 return f'5시간 {(h5_r * 100):.1f}% · 주간 {(wk_r * 100):.1f}%'
             if h5_r is not None:
-                return f'5시간 {(h5_r * 100):.1f}% · 주간 100.0%'
+                return f'5시간 {(h5_r * 100):.1f}%'
             if wk_r is not None:
-                return f'5시간 100.0% · 주간 {(wk_r * 100):.1f}%'
-            if mod_r is not None:
-                return f'5시간 {(mod_r * 100):.1f}% · 주간 100.0%'
-            return '5시간 100.0% · 주간 100.0%'
+                return f'주간 {(wk_r * 100):.1f}%'
+            return '100.0%'
 
         g_str = _fmt_quota(g_5h_e, g_wk_e, g_entry)
         c_str = _fmt_quota(c_5h_e, c_wk_e, c_entry)
