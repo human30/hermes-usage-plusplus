@@ -50,6 +50,44 @@ def canonical_model(model):
 
 
 @functools.lru_cache(maxsize=1024)
+def canonical_provider(u_prov: str = '', s_prov: str = '', base_url: str = '', model: str = '') -> str:
+    """Resolve the definitive billing provider so sessions and usage records never fragment."""
+    u = (u_prov or '').strip()
+    s = (s_prov or '').strip()
+    url = (base_url or '').strip().lower()
+    m = (model or '').strip().lower()
+
+    # Explicit antigravity / google pool aliases
+    if u in ('antigravity-oauth', 'antigravity-pool', 'google-antigravity', 'agy-gw'):
+        return 'antigravity-oauth'
+    if s in ('antigravity-oauth', 'antigravity-pool', 'google-antigravity', 'agy-gw'):
+        if any(k in m for k in ('gemini-', 'claude-', 'argon', 'gpt-oss')):
+            return 'antigravity-oauth'
+
+    # Direct recorded provider takes precedence if it is a specific known provider
+    if u in ('river', 'thehive', 'openai-codex', 'openrouter', 'nous'):
+        return u
+    # If u is generic ('custom' or empty), look at session context or routing
+    if not u or u == 'custom':
+        if s in ('river', 'thehive', 'openai-codex', 'openrouter', 'nous'):
+            return s
+        if 'deploy.com' in url or 'thehive.ai' in url:
+            return 'thehive'
+        if 'river.ai' in url:
+            return 'river'
+        if 'chatgpt.com' in url:
+            return 'openai-codex'
+        if '18080' in url or 'agy://' in url:
+            if any(k in m for k in ('gemini-', 'claude-', 'argon', 'gpt-oss')):
+                return 'antigravity-oauth'
+            return s or 'antigravity-oauth'
+        # Model-specific inference for Gemini/Claude pool models
+        if any(k in m for k in ('gemini-', 'claude-', 'argon')):
+            return 'antigravity-oauth'
+    return u or s or 'custom'
+
+
+@functools.lru_cache(maxsize=1024)
 def group_key(model):
     """One row per provider+model: billing modes and re-cased spellings never split it."""
     return canonical_model(model).casefold()
@@ -139,13 +177,11 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
             with closing(open_readonly(db_path)) as con:
                 con.create_function('canonical_model', 1, canonical_model, deterministic=True)
                 con.create_function('group_key', 1, group_key, deterministic=True)
+                con.create_function('canonical_provider', 4, canonical_provider, deterministic=True)
                 session_cols = {r[1] for r in con.execute('PRAGMA table_info(sessions)').fetchall()}
-                if 'billing_provider' in session_cols:
-                    provider_col = "COALESCE(NULLIF(TRIM(u.billing_provider), ''), NULLIF(TRIM(s.billing_provider), ''), '')"
-                elif 'model_provider' in session_cols:
-                    provider_col = "COALESCE(NULLIF(TRIM(u.billing_provider), ''), NULLIF(TRIM(s.model_provider), ''), '')"
-                else:
-                    provider_col = "COALESCE(u.billing_provider, '')"
+                s_p = "s.billing_provider" if "billing_provider" in session_cols else ("s.model_provider" if "model_provider" in session_cols else "''")
+                s_url = "s.billing_base_url" if "billing_base_url" in session_cols else "''"
+                provider_col = f"canonical_provider(u.billing_provider, {s_p}, {s_url}, u.model)"
                 sql = f'''SELECT COALESCE(MAX(CASE WHEN canonical_model(u.model)=u.model THEN u.model END),
                         canonical_model(MAX(u.model))) AS model,
                     {provider_col} AS provider,
@@ -173,6 +209,7 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
             with closing(sqlite3.connect('file::memory:?mode=memory&cache=shared', uri=True)) as con:
                 con.create_function('canonical_model', 1, canonical_model, deterministic=True)
                 con.create_function('group_key', 1, group_key, deterministic=True)
+                con.create_function('canonical_provider', 4, canonical_provider, deterministic=True)
                 con.row_factory = sqlite3.Row
                 con.execute('PRAGMA query_only=ON')
                 attached_count = 0
@@ -183,12 +220,9 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
                     try:
                         con.execute(f'ATTACH DATABASE ? AS {alias}', (db_path.resolve().as_uri() + '?mode=ro',))
                         cols = {r[1] for r in con.execute(f'PRAGMA {alias}.table_info(sessions)').fetchall()}
-                        if 'billing_provider' in cols:
-                            p_col = f"COALESCE(NULLIF(TRIM(u.billing_provider), ''), NULLIF(TRIM(s.billing_provider), ''), '')"
-                        elif 'model_provider' in cols:
-                            p_col = f"COALESCE(NULLIF(TRIM(u.billing_provider), ''), NULLIF(TRIM(s.model_provider), ''), '')"
-                        else:
-                            p_col = "COALESCE(u.billing_provider, '')"
+                        s_p = f"{alias}.s.billing_provider" if "billing_provider" in cols else (f"{alias}.s.model_provider" if "model_provider" in cols else "''")
+                        s_url = f"{alias}.s.billing_base_url" if "billing_base_url" in cols else "''"
+                        p_col = f"canonical_provider(u.billing_provider, {s_p}, {s_url}, u.model)"
                         subqueries.append(f'''SELECT u.model, {p_col} AS provider, u.billing_mode,
                                                      ('{alias}:' || u.session_id) AS session_id,
                                                      u.api_call_count, u.task, u.cost_status,

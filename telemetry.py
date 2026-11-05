@@ -52,7 +52,7 @@ def save_record(home: Path, record):
 
 
 def read_timing(home: Path, cutoff):
-    from usage_core import canonical_model, collect_state_homes
+    from usage_core import canonical_model, canonical_provider, collect_state_homes
     homes = collect_state_homes(home)
     if not homes:
         return {}
@@ -70,13 +70,18 @@ def read_timing(home: Path, cutoff):
                 deadline = time.monotonic() + 2
                 con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
                 con.create_function('canonical_model', 1, canonical_model, deterministic=True)
-                rows = con.execute('''SELECT t.provider, lower(canonical_model(t.model)) AS model,
+                cols = {r[1] for r in con.execute('PRAGMA history.table_info(sessions)').fetchall()}
+                s_p = "s.billing_provider" if "billing_provider" in cols else "''"
+                s_url = "s.billing_base_url" if "billing_base_url" in cols else "''"
+                con.create_function('canonical_provider', 4, canonical_provider, deterministic=True)
+                rows = con.execute(f'''SELECT canonical_provider(t.provider, {s_p}, {s_url}, t.model) AS provider,
+                                             lower(canonical_model(t.model)) AS model,
                                              COUNT(*) AS timing_samples,
                                              SUM(t.output_tokens) AS sum_out,
                                              SUM(t.duration) AS sum_dur
                                       FROM timing t JOIN history.sessions s ON s.id=t.session_id
                                       WHERE s.started_at >= ?
-                                      GROUP BY t.provider, lower(canonical_model(t.model))''', (cutoff,)).fetchall()
+                                      GROUP BY canonical_provider(t.provider, {s_p}, {s_url}, t.model), lower(canonical_model(t.model))''', (cutoff,)).fetchall()
                 for r in rows:
                     key = (r['provider'], r['model'])
                     if key not in results:
@@ -97,6 +102,8 @@ def read_timing(home: Path, cutoff):
             'timing_samples': data['timing_samples'],
             'avg_tps': avg_tps,
             'avg_latency_s': avg_lat,
+            'sum_dur': dur,
+            'sum_out': data['sum_out'],
             'timing_scope': 'provider_model'
         }
     return final

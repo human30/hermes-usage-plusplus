@@ -58,9 +58,17 @@ def observed_models(home):
 
 def audit(pairs, snapshot):
     """Coverage for this home: which observed models resolve to a tariff."""
+    from usage_core import reference_price, canonical_model
     missing = []
     for provider, model in pairs:
-        if snapshot.lookup_price(provider, model) is None:
+        p = snapshot.lookup_price(provider, model)
+        if p is None:
+            c_m = canonical_model(model)
+            if c_m != model:
+                p = snapshot.lookup_price(provider, c_m)
+            if p is None:
+                p = reference_price(provider, c_m)
+        if p is None:
             missing.append({'provider': provider, 'model': model})
     return missing
 
