@@ -636,6 +636,13 @@ def refresh_prices(home: Path, *, sources=None) -> dict:
     return result
 
 
+_EFFORT_PAT = r'(?:minimal|none|low|medium|high|xhigh|max|ultra|tiered)'
+_GPT_SUFFIX_RE = re.compile(r'(?:--?fast|-[1-9][0-9]*(?:k|m)|-' + _EFFORT_PAT + r')$')
+_GEMINI_SUFFIX_RE = re.compile(r'-' + _EFFORT_PAT + r'$')
+_CLAUDE_SUFFIX_RE = re.compile(r'-(?:thinking|' + _EFFORT_PAT[3:] + r'$')
+_DEEPSEEK_V41_FLASH_RE = re.compile(r'DeepSeek-V4\.1-Flash(?:-\d{4})?')
+
+
 class PriceSnapshot:
     """One validated catalog per request, shared by lookup and health reporting.
 
@@ -645,9 +652,23 @@ class PriceSnapshot:
 
     def __init__(self, home: Path):
         self._data = _read(home)
+        self._exact_route = {}
+        self._fold_route = {}
+        self._thehive_encoded = {}
+        self._owner_rows = []
+        owners = {'openai', 'anthropic', 'google', 'zai', 'stepfun', 'meta', 'deepseek'}
+        for r in self._data['prices']:
+            p, m = r['provider'], r['model']
+            self._exact_route[(p, m)] = r
+            self._fold_route.setdefault((p, m.casefold()), []).append(r)
+            if p in owners:
+                self._owner_rows.append(r)
+            if p == 'thehive':
+                self._thehive_encoded.setdefault(m.replace('/', '-').casefold(), []).append(r)
 
     def lookup_price(self, provider: str, model: str, *, native_only=False) -> SimpleNamespace | None:
-        return _lookup_price(self._data['prices'], provider, model, native_only=native_only)
+        return _lookup_price(self._data['prices'], provider, model, native_only=native_only,
+                             index=self)
 
     def status(self) -> dict:
         return _status(self._data)
@@ -655,7 +676,7 @@ class PriceSnapshot:
 
 def lookup_price(home: Path, provider: str, model: str, *, native_only=False) -> SimpleNamespace | None:
     """Fresh standalone lookup; reuse PriceSnapshot for a batch of models."""
-    return _lookup_price(_read(home)['prices'], provider, model, native_only=native_only)
+    return PriceSnapshot(home).lookup_price(provider, model, native_only=native_only)
 
 
 def _native_ids(row):
@@ -664,7 +685,7 @@ def _native_ids(row):
         version = row.get('model_version', '')
         if version:
             identifiers.add(version.lower())
-        if row['model'] == 'deepseek-flash' and re.fullmatch(r'DeepSeek-V4\.1-Flash(?:-\d{4})?', version):
+        if row['model'] == 'deepseek-flash' and _DEEPSEEK_V41_FLASH_RE.fullmatch(version):
             identifiers.add('deepseek-v4.1-flash')
     return identifiers
 
@@ -723,30 +744,29 @@ def _native_reference(rows, model):
     adjustments = []
     if not matches:
         standard = name
-        effort = r'(?:minimal|none|low|medium|high|xhigh|max|ultra|tiered)'
         if name.startswith('gpt-'):
-            suffix = r'(?:--?fast|-[1-9][0-9]*(?:k|m)|-' + effort + r')$'
-            family = 'openai'
+            suffix_re, family = _GPT_SUFFIX_RE, 'openai'
         elif name.startswith('gemini-'):
-            suffix, family = '-' + effort + '$', 'google'
+            suffix_re, family = _GEMINI_SUFFIX_RE, 'google'
         elif name.startswith('claude-'):
-            suffix, family = r'-(?:thinking|' + effort[3:] + '$', 'anthropic'
+            suffix_re, family = _CLAUDE_SUFFIX_RE, 'anthropic'
         else:
-            suffix, family = r'(?!)', None
-        for _ in range(3):
-            candidate = re.sub(suffix, '', standard)
-            if candidate == standard:
-                break
-            standard = candidate
-            matches = [r for r in candidates if r['provider'] == family and r['model'] == standard]
-            if matches:
-                if len(matches) == 1:
-                    adjustments.append('standard_variant')
-                break
+            suffix_re, family = None, None
+        if suffix_re is not None:
+            for _ in range(3):
+                candidate = suffix_re.sub('', standard)
+                if candidate == standard:
+                    break
+                standard = candidate
+                matches = [r for r in candidates if r['provider'] == family and r['model'] == standard]
+                if matches:
+                    if len(matches) == 1:
+                        adjustments.append('standard_variant')
+                    break
     return (matches[0], adjustments) if len(matches) == 1 else (None, [])
 
 
-def _lookup_price(rows, provider: str, model: str, *, native_only=False) -> SimpleNamespace | None:
+def _lookup_price(rows, provider: str, model: str, *, native_only=False, index=None) -> SimpleNamespace | None:
     """Published paid route first, then the model owner's official API reference.
 
     Free routes use owner API reference values, never zero as a savings proxy.
@@ -761,17 +781,32 @@ def _lookup_price(rows, provider: str, model: str, *, native_only=False) -> Simp
         provider, route_model = prefix, rest
     reference_route = provider == 'opencode-go'
     provider = {'openai-codex': 'openai', 'opencode-go': 'opencode'}.get(provider, provider)
-    direct = _route_match(rows, provider, model)
-    if direct is None:
-        direct = _route_match(rows, provider, route_model)
-    if direct is None and requested == 'opencodex' and prefix == 'thehive':
-        # OpenCodex transport IDs encode the upstream namespace slash as '-'.
-        # Require a unique complete published ID; never trim model/version suffixes.
-        folded = route_model.casefold()
-        encoded = [r for r in rows if r['provider'] == 'thehive'
-                   and r['model'].replace('/', '-').casefold() == folded]
-        if len(encoded) == 1:
-            direct = encoded[0]
+    if index is not None:
+        direct = index._exact_route.get((provider, model))
+        if direct is None:
+            folded = index._fold_route.get((provider, model.casefold()), [])
+            direct = folded[0] if len(folded) == 1 else None
+        if direct is None:
+            direct = index._exact_route.get((provider, route_model))
+            if direct is None:
+                folded = index._fold_route.get((provider, route_model.casefold()), [])
+                direct = folded[0] if len(folded) == 1 else None
+        if direct is None and requested == 'opencodex' and prefix == 'thehive':
+            encoded = index._thehive_encoded.get(route_model.casefold(), [])
+            if len(encoded) == 1:
+                direct = encoded[0]
+    else:
+        direct = _route_match(rows, provider, model)
+        if direct is None:
+            direct = _route_match(rows, provider, route_model)
+        if direct is None and requested == 'opencodex' and prefix == 'thehive':
+            # OpenCodex transport IDs encode the upstream namespace slash as '-'.
+            # Require a unique complete published ID; never trim model/version suffixes.
+            folded = route_model.casefold()
+            encoded = [r for r in rows if r['provider'] == 'thehive'
+                       and r['model'].replace('/', '-').casefold() == folded]
+            if len(encoded) == 1:
+                direct = encoded[0]
     adjustments = []
     zero_route = (direct is not None and direct['input_cost_per_million'] is not None
                   and direct['output_cost_per_million'] is not None
@@ -787,7 +822,8 @@ def _lookup_price(rows, provider: str, model: str, *, native_only=False) -> Simp
     if row is not None and reference_route:
         basis = 'provider_reference'
     if row is None:
-        row, native_adjustments = _native_reference(rows, model)
+        candidate_rows = index._owner_rows if index is not None else rows
+        row, native_adjustments = _native_reference(candidate_rows, model)
         if row is None:
             return None
         adjustments.extend(native_adjustments)

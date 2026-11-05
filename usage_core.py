@@ -1,6 +1,7 @@
 """Bounded, read-only Hermes usage aggregation. No network or credential access."""
 from __future__ import annotations
 
+import functools
 import re
 import sqlite3
 import time
@@ -18,34 +19,37 @@ CLAUDE_EFFORT = re.compile(r'-(?:thinking|minimal|none|low|medium|high|xhigh|max
 SNAPSHOT_SUFFIX = re.compile(r'-(?:(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])|20\d{6}|20\d{2}-\d{2}-\d{2}|\d{4})$')
 
 
+@functools.lru_cache(maxsize=1024)
 def canonical_model(model):
     """Collapse aliases, reasoning-effort route names, and dated snapshots onto the model ID."""
     if not isinstance(model, str):
         return model
     name = model.strip()
-    for prefix in ('google-antigravity/', 'aistudio/'):
-        if name.startswith(prefix):
-            name = name[len(prefix):]
-            break
-    if 'gemini-' in name.lower():
+    if name.startswith('google-antigravity/'):
+        name = name[19:]
+    elif name.startswith('aistudio/'):
+        name = name[9:]
+    low = name.lower()
+    if 'gemini-' in low:
         for _ in range(3):
             stripped = GEMINI_EFFORT.sub('', name)
             if stripped == name:
                 break
             name = stripped
-    if 'claude-' in name.lower():
+    if 'claude-' in low:
         for _ in range(3):
             stripped = CLAUDE_EFFORT.sub('', name)
             if stripped == name:
                 break
             name = stripped
-    if any(k in name.lower() for k in ('deepseek', 'gpt-', 'claude-')):
+    if 'deepseek' in low or 'gpt-' in low or 'claude-' in low:
         stripped = SNAPSHOT_SUFFIX.sub('', name)
         if stripped != name:
             name = stripped
     return name
 
 
+@functools.lru_cache(maxsize=1024)
 def group_key(model):
     """One row per provider+model: billing modes and re-cased spellings never split it."""
     return canonical_model(model).casefold()
@@ -60,6 +64,7 @@ def open_readonly(path: Path):
     return con
 
 
+@functools.lru_cache(maxsize=256)
 def reference_price(provider: str, model: str):
     """Use Hermes's bundled official rate snapshots only; never fetch on summary reads.
 
