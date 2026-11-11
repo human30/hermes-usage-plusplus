@@ -49,7 +49,28 @@ JSON_SOURCES = {'nous', 'openrouter'} | set(EXTRA_JSON_SOURCES)
 # The provider's own pricing page may 301 to a re-branded canonical location.
 # Only these exact origins are accepted, and the source URL itself stays the
 # provider domain so every refresh re-proves that redirect.
-VERIFIED_REDIRECTS = {'thehive': ('https://deploy.com/pricing',)}
+VERIFIED_REDIRECTS = {'thehive': ('https://deploy.com/pricing',),
+                      # Gemini pricing moved into AI Studio; the provider domain
+                      # still 301s there, so every refresh re-proves the hop.
+                      'google': ('https://aistudio.google.com/docs/pricing',)}
+
+# Meta publishes mode/tier columns under fixed labels whose order changes.
+META_MODES = {
+    'standard': 'Standard mode (per 1M tokens)',
+    'contributor': 'Contributor mode (per 1M tokens)',
+    'base': 'Up to 200K input tokens (per 1M tokens)',
+    'above': 'Over 200K input tokens (per 1M tokens)',
+}
+META_LABELS = {'Input': 0, 'Cached input': 1, 'Output': 2}
+META_TIER_THRESHOLD = 200000
+META_MODELS = {
+    'muse-wonder-pricing': {'muse-wonder-1.0': 'standard'},
+    'muse-spark-pricing': {'muse-spark-1.1': 'standard', 'muse-spark-1.2': 'standard',
+                           'muse-spark-1.3': 'standard',
+                           'muse-spark-1.2-contributor': 'contributor',
+                           'muse-spark-1.3-contributor': 'contributor'},
+    'muse-ember-pricing': {'muse-ember-1.0': 'tiered'},
+}
 
 
 class _SourceError(ValueError):
@@ -237,7 +258,10 @@ def _parse_api(name, payload, checked_at):
         raise ValueError('incomplete_catalog')
     allowed = set(RATE_FIELDS.values()) | {'request', 'input_cache_write_1h', 'overrides',
         'original', 'image', 'image_output', 'audio', 'audio_output', 'input_audio_cache',
-        'internal_reasoning', 'web_search'}
+        'internal_reasoning', 'web_search',
+        # Per-token image pricing on embedding/OCR routes; it never changes the
+        # text-token tariff, so it is accepted and deliberately not applied.
+        'image_token'}
     rows, seen = [], set()
     for model in data:
         if not isinstance(model, dict):
@@ -479,12 +503,97 @@ def _parse_anthropic(document, checked_at):
     return rows, {'model_count': count, 'skipped_count': count - len(rows)}
 
 
+def _mentions(text, model):
+    """The page names a model by its exact API ID, never by a neighbouring one."""
+    return re.search(r'(?<![\w./:~+\-])' + re.escape(model) + r'(?![\w/:~+\-]|\.[\w])',
+                     text or '') is not None
+
+
+def _native_rates(cells):
+    rates = []
+    for cell in cells:
+        match = re.fullmatch(r'\$([0-9]+(?:\.[0-9]+)?)', cell)
+        if not match:
+            raise ValueError('unknown_native_rate')
+        rates.append(_rate(match[1]))
+    return rates
+
+
+def _parse_meta(document, checked_at):
+    """Meta's usage tables, matched by column label instead of column position.
+
+    The page has published Contributor before Standard and back again, and it
+    now prints a long-context tier for one model. A model is priced only where
+    its exact API ID is named in that table's own intro, so a reordered or
+    neighbouring tariff can never be borrowed.
+    """
+    found = []
+    for table in document.tables:
+        cells = [[' '.join(c['text'].split()) for c in r] for r in table['rows']]
+        if not cells or not cells[0] or cells[0][0] != 'Usage':
+            continue
+        supported = META_MODELS.get(table.get('heading') or '')
+        if not supported:
+            continue
+        mentioned = [(model, mode) for model, mode in sorted(supported.items())
+                     if _mentions(table.get('intro'), model)]
+        if not mentioned:
+            continue
+        columns = {label: index for index, label in enumerate(cells[0])
+                   if label in META_MODES.values()}
+        if not columns:
+            raise ValueError('changed_native_modes')
+        width = len(cells[0])
+        values = {}
+        for row in cells[1:]:
+            if not row or row[0] not in META_LABELS or len(row) != width:
+                raise ValueError('changed_native_rows')
+            if row[0] in values:
+                raise ValueError('duplicate_native_row')
+            values[row[0]] = row
+        if set(values) != set(META_LABELS):
+            raise ValueError('missing_native_rates')
+        ordered = sorted(META_LABELS, key=lambda label: META_LABELS[label])
+        for model, mode in mentioned:
+            labels = [META_MODES[key] for key in ('base', 'above')] if mode == 'tiered' \
+                else [META_MODES[mode]]
+            if any(label not in columns for label in labels):
+                raise ValueError('changed_native_modes')
+            found.append((model, mode,
+                          [values[label][columns[labels[0]]] for label in ordered],
+                          [values[label][columns[labels[1]]] for label in ordered]
+                          if mode == 'tiered' else None))
+    if not found or len({model for model, _, _, _ in found}) != len(found):
+        raise ValueError('missing_or_ambiguous_native_table')
+    rows = []
+    for model, mode, cells, above in found:
+        rates = _native_rates(cells)
+        condition = ('Model-owner official USD/1M token API reference; '
+                     'tools/storage excluded; not billed')
+        condition += ('; Contributor mode only; discounted rate requires permission for model training'
+                      if mode == 'contributor' else '; Standard mode')
+        row = _row('meta', model, checked_at, condition)
+        row.update(input_cost_per_million=rates[0], cache_read_cost_per_million=rates[1],
+                   output_cost_per_million=rates[2])
+        if above is not None:
+            upper = _native_rates(above)
+            row['tier_threshold_tokens'] = META_TIER_THRESHOLD
+            row['above_threshold_rates'] = {'input_cost_per_million': upper[0],
+                                            'cache_read_cost_per_million': upper[1],
+                                            'output_cost_per_million': upper[2]}
+            row['source'] += ('; long-context tier bills every token of a request above '
+                              '200K input tokens at the higher rates, never proportionally')
+        rows.append(row)
+    return rows, {'model_count': len(rows), 'skipped_count': 0}
+
+
 def _parse_native_table(name, document, checked_at):
     """Small exact-ID contracts; adjacent model/tier tariffs are never borrowed."""
+    if name == 'meta':
+        return _parse_meta(document, checked_at)
     headers = {
         'zai': ['Model', 'Input', 'Cached Input', 'Cached Input Storage', 'Output'],
         'stepfun': ['Model', 'Billing unit', 'Input (cache miss)', 'Input (cache hit)', 'Output'],
-        'meta': ['Usage', 'Standard mode (per 1M tokens)', 'Contributor mode (per 1M tokens)'],
     }[name]
     if name == 'zai':
         currencies = [currency for paragraph in document.paragraphs for currency in re.findall(
@@ -496,42 +605,25 @@ def _parse_native_table(name, document, checked_at):
         cells = [[' '.join(c['text'].split()) for c in r] for r in table['rows']]
         if not cells or cells[0] != headers:
             continue
-        if name == 'meta':
-            supported = {
-                'muse-wonder-pricing': ('muse-wonder-1.0',),
-                'muse-spark-pricing': ('muse-spark-1.1', 'muse-spark-1.2', 'muse-spark-1.3',
-                                       'muse-spark-1.2-contributor', 'muse-spark-1.3-contributor'),
-            }.get(table['heading'], ())
-            models = [model for model in supported if re.search(
-                r'(?<![\w./:~+\-])' + re.escape(model) + r'(?![\w/:~+\-]|\.[\w])', table['intro'])]
-            if not models:
+        labels = {'GLM-5.3-Flash'} if name == 'zai' else {
+            'step-5-preview', 'step-3.7-flash', 'step-3.5-flash',
+            'step-3.5-flash-2603', 'step-1o-turbo-vision'}
+        for r in cells[1:]:
+            if not r or r[0] not in labels:
                 continue
-            values = {r[0]: r for r in cells[1:] if len(r) == 3}
-            if len(values) != len(cells) - 1 or set(values) != {'Input', 'Output', 'Cached input'}:
+            label = r[0]
+            if len(r) != 5 or (name == 'stepfun' and r[1] != '1M tokens'):
                 raise ValueError('changed_native_rows')
-            for model in models:
-                column = 2 if model.endswith('-contributor') else 1
-                found.append((model, [values[k][column] for k in ('Input','Cached input','Output')]))
-        else:
-            labels = {'GLM-5.3-Flash'} if name == 'zai' else {
-                'step-5-preview', 'step-3.7-flash', 'step-3.5-flash',
-                'step-3.5-flash-2603', 'step-1o-turbo-vision'}
-            for r in cells[1:]:
-                if not r or r[0] not in labels:
-                    continue
-                label = r[0]
-                if len(r) != 5 or (name == 'stepfun' and r[1] != '1M tokens'):
-                    raise ValueError('changed_native_rows')
-                if name == 'zai':
-                    intro = ' '.join(table['intro'].split())
-                    units = re.findall(r'\bper\s+([^;]+?\btokens?\b)', intro, re.I)
-                    currencies = re.findall(
-                        r'\b(?:prices?(?: are)? in|currency\s*:?)\s+([A-Za-z]+)', intro, re.I)
-                    if ('Prices per 1M tokens.' not in intro or set(units) != {'1M tokens'}
-                            or any(currency != 'USD' for currency in currencies)):
-                        raise ValueError('unverified_currency_or_units')
-                found.append(('glm-5.3-flash' if name == 'zai' else label,
-                              [r[1],r[2],r[4]] if name == 'zai' else r[2:5]))
+            if name == 'zai':
+                intro = ' '.join(table['intro'].split())
+                units = re.findall(r'\bper\s+([^;]+?\btokens?\b)', intro, re.I)
+                currencies = re.findall(
+                    r'\b(?:prices?(?: are)? in|currency\s*:?)\s+([A-Za-z]+)', intro, re.I)
+                if ('Prices per 1M tokens.' not in intro or set(units) != {'1M tokens'}
+                        or any(currency != 'USD' for currency in currencies)):
+                    raise ValueError('unverified_currency_or_units')
+            found.append(('glm-5.3-flash' if name == 'zai' else label,
+                          [r[1],r[2],r[4]] if name == 'zai' else r[2:5]))
     if not found or (name == 'zai' and len(found) != 1) or len({m for m, _ in found}) != len(found):
         raise ValueError('missing_or_ambiguous_native_table')
     rows = []
@@ -543,9 +635,6 @@ def _parse_native_table(name, document, checked_at):
                 raise ValueError('unknown_native_rate')
             rates.append(_rate(match[1]))
         condition = 'Model-owner official USD/1M token API reference; tools/storage excluded; not billed'
-        if name == 'meta':
-            condition += ('; Contributor mode only; discounted rate requires permission for model training'
-                          if model.endswith('-contributor') else '; Standard mode')
         row = _row(name, model, checked_at, condition)
         row.update(input_cost_per_million=rates[0], cache_read_cost_per_million=rates[1], output_cost_per_million=rates[2])
         if name == 'stepfun' and model == 'step-5-preview':

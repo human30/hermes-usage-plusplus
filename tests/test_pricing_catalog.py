@@ -465,6 +465,44 @@ class CatalogTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 p._parse('meta', invalid, 1000)
 
+    def test_meta_reordered_columns_and_tiered_ember_rates(self):
+        p = self.module()
+        reordered_spark = (
+            '<h3 id="muse-spark-pricing">Muse Spark</h3>'
+            '<p>Models: <code>muse-spark-1.3</code>, <code>muse-spark-1.3-contributor</code>.</p>'
+            '<table><tr><th>Usage</th><th>Contributor mode (per 1M tokens)</th><th>Standard mode (per 1M tokens)</th></tr>'
+            '<tr><td>Input</td><td>$0.10</td><td>$1.25</td></tr>'
+            '<tr><td>Output</td><td>$0.20</td><td>$4.25</td></tr>'
+            '<tr><td>Cached input</td><td>$0.002</td><td>$0.15</td></tr></table>'
+        )
+        tiered_ember = (
+            '<h3 id="muse-ember-pricing">Muse Ember</h3>'
+            '<p>Model: <code>muse-ember-1.0</code>.</p>'
+            '<table><tr><th>Usage</th><th>Up to 200K input tokens (per 1M tokens)</th><th>Over 200K input tokens (per 1M tokens)</th></tr>'
+            '<tr><td>Input</td><td>$2.00</td><td>$4.00</td></tr>'
+            '<tr><td>Cached input</td><td>$0.20</td><td>$0.40</td></tr>'
+            '<tr><td>Output</td><td>$10.00</td><td>$15.00</td></tr></table>'
+        )
+        result = p.refresh_prices(self.home, sources={'meta': reordered_spark + tiered_ember})
+        self.assertEqual(result['sources']['meta']['status'], 'ok')
+        self.assertEqual(result['sources']['meta']['count'], 3)
+        self.assertEqual(p.lookup_price(self.home, 'custom', 'muse-spark-1.3').input_cost_per_million, Decimal('1.25'))
+        self.assertEqual(p.lookup_price(self.home, 'custom', 'muse-spark-1.3-contributor').input_cost_per_million, Decimal('0.10'))
+        ember = p.lookup_price(self.home, 'custom', 'muse-ember-1.0')
+        self.assertIsNotNone(ember)
+        self.assertEqual(ember.input_cost_per_million, Decimal('2'))
+        self.assertEqual(ember.tier_threshold_tokens, 200000)
+        self.assertEqual(ember.above_threshold_rates, {
+            'input_cost_per_million': '4.00',
+            'cache_read_cost_per_million': '0.40',
+            'output_cost_per_million': '15.00',
+        })
+        self.assertEqual(p.VERIFIED_REDIRECTS.get('google'), ('https://aistudio.google.com/docs/pricing',))
+        with_img_tok = catalog([model('vendor/embed-ocr', prompt='0.000001', completion='0.000002', image_token='0.000005')])
+        img_res = p.refresh_prices(self.home, sources={'openrouter': with_img_tok})
+        self.assertEqual(img_res['sources']['openrouter']['status'], 'ok')
+        self.assertEqual(p.lookup_price(self.home, 'openrouter', 'vendor/embed-ocr').input_cost_per_million, Decimal('1'))
+
     def test_atomic_replace_failure_preserves_existing_file_and_removes_temp(self):
         from unittest.mock import patch
         p = self.module()

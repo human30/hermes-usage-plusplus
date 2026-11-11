@@ -10,6 +10,7 @@ import re
 import time
 from datetime import datetime, timezone
 from decimal import Decimal
+from html import unescape
 from html.parser import HTMLParser
 
 SOURCES = {
@@ -483,8 +484,8 @@ def _google_value(text, checked_at):
 
 
 def _google_row(anchor, data, checked_at):
-    if (not data or len(data[0]) != 3 or data[0][:2] != ['', 'Free Tier']
-            or data[0][2] != GOOGLE_PAID_HEADER):
+    if (not data or len(data[0]) != 3 or data[0][1] != 'Free Tier'
+            or data[0][2] != GOOGLE_PAID_HEADER or data[0][0] not in ('', 'Feature')):
         raise ValueError('unverified_units')
     values = {}
     for cells in data[1:]:
@@ -552,6 +553,77 @@ def _google(document, checked_at):
     return rows, {'model_count': len(rows) + missing, 'skipped_count': missing}
 
 
+MARKDOC_PRE = re.compile(r'<pre>(.*?)</pre>', re.S)
+MARKDOC_SECTION = re.compile(r'^##\s+.*?\s*\{%\s*id="([^"]+)"\s*%\}$')
+MARKDOC_TAB = re.compile(r'^\{%\s*tab title="([^"]+)"\s*%\}$')
+MARKDOC_CELL = re.compile(r'^ {0,3}\* (.*)$')
+MARKDOC_TAG = re.compile(r'\{%.*?%\}')
+
+
+def _markdoc_tables(text):
+    """(section id, tab title, grid) for every Markdoc table, in document order.
+
+    The provider also publishes the same pricing document as escaped Markdoc in
+    one <pre> block, so the identical Standard-tier contracts are read from that
+    rendering when the HTML tables are gone. Cells are the `* ` bullets and rows
+    are separated by `---`; anything unstructured stays in the cell text and is
+    rejected later by the per-cell rate contract.
+    """
+    section = tab = None
+    grid = row = None
+    tables = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith('{%'):
+            if line == '{% table %}':
+                grid, row = [], []
+            elif line == '{% /table %}':
+                if grid is not None and row:
+                    grid.append(row)
+                if grid is not None:
+                    tables.append((section, tab, [cells for cells in grid if cells]))
+                grid = row = None
+            else:
+                match = MARKDOC_TAB.match(line)
+                if match:
+                    tab = match.group(1)
+            continue
+        if grid is None:
+            match = MARKDOC_SECTION.match(line)
+            if match:
+                section, tab = match.group(1), None
+            continue
+        if not line:
+            continue
+        if line == '---':
+            if row:
+                grid.append(row)
+            row = []
+            continue
+        match = MARKDOC_CELL.match(raw)
+        if match and row is not None:
+            row.append(MARKDOC_TAG.sub('', match.group(1)).strip())
+        elif row:
+            row[-1] += ' ' + MARKDOC_TAG.sub('', line)
+    return tables
+
+
+def _google_markdoc(text, checked_at):
+    """Standard-tier Gemini rates from the escaped-Markdoc rendering."""
+    rows, seen = [], set()
+    for section, tab, grid in _markdoc_tables(text):
+        if section not in GOOGLE_MODEL_SECTIONS or tab != 'Standard':
+            continue
+        if section in seen:
+            raise ValueError('duplicate_model_section')
+        seen.add(section)
+        rows.append(_google_row(section, grid, checked_at))
+    if not rows:
+        raise ValueError('no_supported_prices')
+    missing = len(GOOGLE_MODEL_SECTIONS) - len(rows)
+    return rows, {'model_count': len(rows) + missing, 'skipped_count': missing}
+
+
 def parse(name, payload, checked_at, deadline=None):
     """Return (rows, coverage), matching pricing_catalog._parse's row schema."""
     if name not in SOURCES:
@@ -566,9 +638,14 @@ def parse(name, payload, checked_at, deadline=None):
         raise ValueError('response_too_large')
     if name in JSON_SOURCES:
         return _river(payload, checked_at)
+    text = payload.decode('utf-8')
+    if name == 'google' and '{% table %}' in text and '<table' not in text.lower():
+        body = MARKDOC_PRE.search(text)
+        if body is None:
+            raise ValueError('missing_markdoc_tables')
+        return _google_markdoc(unescape(body.group(1)), checked_at)
     document = _Document(min(deadline, time.monotonic() + 5) if deadline is not None else time.monotonic() + 5)
     document.check()
-    text = payload.decode('utf-8')
     for start in range(0, len(text), 16384):
         document.check()
         document.feed(text[start:start + 16384])

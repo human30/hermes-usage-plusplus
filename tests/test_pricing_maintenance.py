@@ -146,6 +146,24 @@ class MaintenanceTests(unittest.TestCase):
         result = p.report(self.home, refresh=False)
         self.assertEqual(result['models'], 1, 'GROUP BY keeps one row per provider/model')
 
+    def test_official_reference_degrades_cleanly_without_runtime_or_on_lookup_error(self):
+        p = self.module()
+        write_usage(self.home, [('nous', 'vendor/priced-model', 1),
+                                ('nous', 'vendor/fallback-model', 1)])
+        write_prices(self.home)
+        with patch.object(p, 'official_reference', return_value=(None, None)):
+            degraded = p.report(self.home, refresh=False)
+        self.assertEqual(degraded['reference'], 'catalog_only')
+        self.assertEqual(degraded['missing'], [{'provider': 'nous', 'model': 'vendor/fallback-model'}])
+
+        def exploding_ref(prov, mod):
+            raise RuntimeError('broken runtime snapshot')
+
+        with patch.object(p, 'official_reference', return_value=(exploding_ref, lambda m: m)):
+            isolated = p.report(self.home, refresh=False)
+        self.assertEqual(isolated['reference'], 'hermes_runtime')
+        self.assertEqual(isolated['missing'], [{'provider': 'nous', 'model': 'vendor/fallback-model'}])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -284,6 +284,46 @@ class ExtraTests(unittest.TestCase):
         for row in rows:
             self.assertNotIn('99', [row[f] for f in p.RATE_FIELDS if row[f]])
 
+    def test_google_markdoc_pre_rendering_and_feature_header(self):
+        from html import escape
+        p = self.module()
+        markdoc = (
+            '## Gemini 2.5 Flash {% id="gemini-2.5-flash" %}\n'
+            '{% tab title="Standard" %}\n'
+            '{% table %}\n'
+            '* Feature\n'
+            '* Free Tier\n'
+            f'* {p.GOOGLE_PAID_HEADER}\n'
+            '---\n'
+            '* Input price\n'
+            '* Free of charge\n'
+            '* $0.30 (text / image / video)\n'
+            '---\n'
+            '* Output price (including thinking tokens)\n'
+            '* Free of charge\n'
+            '* $2.50\n'
+            '---\n'
+            '* Context caching price\n'
+            '* Not available\n'
+            '* $0.03 (text / image / video)\n'
+            '{% /table %}\n'
+            '{% tab title="Batch" %}\n'
+            '{% table %}\n'
+            '* Feature\n* Free Tier\n'
+            f'* {p.GOOGLE_PAID_HEADER}\n---\n* Input price\n* Free\n* $99.00\n'
+            '{% /table %}\n'
+        )
+        payload = ('<html><body><pre>' + escape(markdoc) + '</pre></body></html>').encode('utf-8')
+        rows, stats = p.parse('google', payload, 1000)
+        self.assertEqual([r['model'] for r in rows], ['gemini-2.5-flash'])
+        self.assertEqual([rows[0][f] for f in p.RATE_FIELDS], ['0.30', '2.50', '0.03', None])
+        self.assertEqual(stats['model_count'], len(p.GOOGLE_MODEL_SECTIONS))
+        with self.assertRaisesRegex(ValueError, 'missing_markdoc_tables'):
+            p.parse('google', b'<html><body>{% table %}</body></html>', 1000)
+        dup = ('<html><body><pre>' + escape(markdoc + '\n' + markdoc) + '</pre></body></html>').encode('utf-8')
+        with self.assertRaisesRegex(ValueError, 'duplicate_model_section'):
+            p.parse('google', dup, 1000)
+
     def test_input_limits_deadlines_and_unknown_source(self):
         p = self.module()
         for name, payload, error in [

@@ -56,19 +56,41 @@ def observed_models(home):
     return [(str(provider or ''), str(model)) for provider, model in rows]
 
 
-def audit(pairs, snapshot):
+def official_reference():
+    """Official-docs reference fallback from Hermes' bundled rate snapshot.
+
+    This script must also run from a plain interpreter (systemd, cron), where
+    Hermes' own package directory is not on sys.path. The runtime is added only
+    when it really exists, and a missing runtime degrades the audit to the
+    refreshed catalog instead of failing every home.
+    """
+    base = Path(os.environ.get('HERMES_HOME') or (Path.home() / '.hermes'))
+    runtime = base / 'hermes-agent'
+    if (runtime / 'agent' / 'usage_pricing.py').is_file() and str(runtime) not in sys.path:
+        sys.path.insert(0, str(runtime))
+    try:
+        from agent.usage_pricing import BillingRoute  # noqa: F401  (probe only)
+        from usage_core import canonical_model, reference_price
+    except Exception:  # noqa: BLE001 - no runtime means no reference tier
+        return None, None
+    return reference_price, canonical_model
+
+
+def audit(pairs, snapshot, reference=None):
     """Coverage for this home: which observed models resolve to a tariff."""
-    from usage_core import reference_price, canonical_model
+    reference_price, canonical_model = reference or (None, None)
     missing = []
     for provider, model in pairs:
-        p = snapshot.lookup_price(provider, model)
-        if p is None:
-            c_m = canonical_model(model)
-            if c_m != model:
-                p = snapshot.lookup_price(provider, c_m)
-            if p is None:
-                p = reference_price(provider, c_m)
-        if p is None:
+        entry = snapshot.lookup_price(provider, model)
+        canonical = canonical_model(model) if canonical_model is not None else None
+        if entry is None and canonical and canonical != model:
+            entry = snapshot.lookup_price(provider, canonical)
+        if entry is None and reference_price is not None:
+            try:
+                entry = reference_price(provider, canonical or model)
+            except Exception:  # noqa: BLE001 - a reference failure is not a priced model
+                entry = None
+        if entry is None:
             missing.append({'provider': provider, 'model': model})
     return missing
 
@@ -112,7 +134,8 @@ def report(home, *, refresh=True):
     status = pricing_catalog.status(home)
     snapshot = pricing_catalog.PriceSnapshot(home)
     pairs = observed_models(home)
-    missing = audit(pairs, snapshot)
+    reference = official_reference()
+    missing = audit(pairs, snapshot, reference)
     result = {
         'schema_version': REPORT_SCHEMA_VERSION,
         'home': str(home),
@@ -129,6 +152,7 @@ def report(home, *, refresh=True):
         'priced': len(pairs) - len(missing),
         'missing': missing,
         'complete': not missing,
+        'reference': 'hermes_runtime' if reference[0] is not None else 'catalog_only',
     }
     result['report_path'] = str(_write_report(home, result))
     return result
