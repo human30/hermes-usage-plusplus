@@ -416,6 +416,10 @@ def _parse_openai(document, checked_at):
             raise ValueError('changed_columns')
         cells = [_astro(cell, 0) for cell in cells]
         label = cells[0]
+        if isinstance(label, dict):
+            if set(label) != {'label', 'deprecated'} or type(_astro(label['deprecated'], 0)) is not bool:
+                raise ValueError('invalid_model_label')
+            label = _astro(label['label'], 0)
         if not isinstance(label, str):
             raise ValueError('invalid_model_label')
         match = re.fullmatch(r'([a-z0-9][a-z0-9.\-]*)(?: \(<([0-9]+)K context length\))?', label)

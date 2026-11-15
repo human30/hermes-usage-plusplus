@@ -638,6 +638,19 @@ class CatalogTests(unittest.TestCase):
                 self.assertEqual(result['sources']['openai']['status'], 'error')
                 self.assertEqual(p.lookup_price(self.home, 'openai', 'gpt-example').input_cost_per_million, Decimal(2))
 
+    def test_openai_deprecated_label_object_and_malformed_objects(self):
+        p = self.module()
+        valid = {'label': [0, 'gpt-legacy'], 'deprecated': [0, True]}
+        result = p.refresh_prices(self.home, sources={'openai': openai_page([[valid, 1, '.1', 2]])})
+        self.assertEqual(result['sources']['openai']['status'], 'ok')
+        self.assertEqual(p.lookup_price(self.home, 'openai', 'gpt-legacy').output_cost_per_million, Decimal(2))
+        for bad in ({'label': [0, 'gpt-legacy'], 'deprecated': [0, 'true']},
+                    {'label': [0, 'gpt-legacy'], 'deprecated': [0, True], 'extra': [0, 1]},
+                    {'label': [0, 'gpt-legacy']}, {'label': [1, 'gpt-legacy'], 'deprecated': [0, True]}):
+            result = p.refresh_prices(self.home, sources={'openai': openai_page([[bad, 1, '.1', 2]])})
+            self.assertEqual(result['sources']['openai']['status'], 'error')
+            self.assertIsNotNone(p.lookup_price(self.home, 'openai', 'gpt-legacy'))
+
     def test_anthropic_headers_cache_hits_and_write_duration_are_explicit(self):
         p = self.module()
         result = p.refresh_prices(self.home, sources={'anthropic': anthropic_page()})

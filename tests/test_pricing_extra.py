@@ -233,6 +233,15 @@ class ExtraTests(unittest.TestCase):
             self.assertEqual(row['checked_at'], checked)
             self.assertIn('UTC', row['pricing_version'])
 
+    def test_google_hydrogen_exact_published_section(self):
+        p = self.module()
+        page = google_page([('gemini-4-hydrogen', [('Input price', '$1.25'),
+            ('Output price (including thinking tokens)', '$5.00'),
+            ('Context caching price', '$0.12')])])
+        rows, _ = p.parse('google', page, 1000)
+        self.assertEqual(rows[0]['model'], 'gemini-4-hydrogen')
+        self.assertEqual([rows[0][f] for f in p.RATE_FIELDS], ['1.25', '5.00', '0.12', None])
+
     def test_google_scheduled_rate_switches_after_the_published_transition(self):
         from datetime import datetime, timezone
         p = self.module()

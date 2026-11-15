@@ -48,6 +48,7 @@ ROUTE_ALIASES = {}  # No official evidence of cross-version Hive equivalence.
 # Standard USD/1M-token table are mapped; media/audio/TTS/Live/embedding sections
 # and their per-image/per-second or per-minute rates are deliberately excluded.
 GOOGLE_MODEL_SECTIONS = {
+    'gemini-4-hydrogen': 'gemini-4-hydrogen',
     'gemini-4-argon': 'gemini-4-argon',
     'gemini-3.8-flash': 'gemini-3.8-flash',
     'gemini-3.6-flash': 'gemini-3.6-flash',
