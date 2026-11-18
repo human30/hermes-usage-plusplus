@@ -18,6 +18,7 @@ SOURCES = {
     'opencode': 'https://opencode.ai/v2/docs/console/models/',
     'thehive': 'https://thehive.ai/pricing',
     'google': 'https://ai.google.dev/gemini-api/docs/pricing',
+    'upstage': 'https://console.upstage.ai/docs/models/solar-mini-4',
     'river': 'https://console.river.ai/api/public/pricing',
 }
 JSON_SOURCES = frozenset({'river'})
@@ -625,6 +626,48 @@ def _google_markdoc(text, checked_at):
     return rows, {'model_count': len(rows) + missing, 'skipped_count': missing}
 
 
+class _UpstageDocument(_Document):
+    """Only the model-detail content, not the navigation or script data."""
+
+    def __init__(self, deadline):
+        super().__init__(deadline)
+        self.main_count = 0
+
+    def handle_starttag(self, tag, attrs):
+        super().handle_starttag(tag, attrs)
+        if tag == 'main':
+            self.main_count += 1
+
+    def handle_data(self, data):
+        if any(tag == 'main' for tag, _ in self.stack):
+            super().handle_data(data)
+
+
+UPSTAGE_CARD = re.compile(r'\bPrice \$\s*([0-9]+(?:\.[0-9]+)?)\s*/1M tokens '
+                          r'(Input Token|Output Token|Cached Token)\b')
+UPSTAGE_FIELDS = {'Input Token': 'input_cost_per_million',
+                  'Output Token': 'output_cost_per_million',
+                  'Cached Token': 'cache_read_cost_per_million'}
+
+
+def _upstage(document, checked_at):
+    text = _clean(' '.join(document.text))
+    _, title, detail = text.partition('Solar Mini 4 ')
+    before_versions, versions, version_detail = detail.partition(' Versions ')
+    if (document.main_count != 1 or any(tag == 'main' for tag, _ in document.stack)
+            or not title or not versions
+            or not re.match(r'solar-mini4-[0-9]{6} Alias: solar-mini4(?: |$)', version_detail)):
+        raise ValueError('unknown_model_section')
+    cards = UPSTAGE_CARD.findall(before_versions)
+    if (len(cards) != len(UPSTAGE_FIELDS) or {label for _, label in cards} != UPSTAGE_FIELDS.keys()
+            or len(re.findall(r'\bPrice\b', before_versions)) != len(cards)
+            or FOREIGN_CURRENCY.search(before_versions)):
+        raise ValueError('unknown_price_card')
+    row = _row('upstage', 'solar-mini4', checked_at, 'Solar Mini 4 model detail; USD/1M tokens')
+    row.update({UPSTAGE_FIELDS[label]: _price('$' + rate) for rate, label in cards})
+    return [row], {'model_count': 1, 'skipped_count': 0}
+
+
 def parse(name, payload, checked_at, deadline=None):
     """Return (rows, coverage), matching pricing_catalog._parse's row schema."""
     if name not in SOURCES:
@@ -645,7 +688,9 @@ def parse(name, payload, checked_at, deadline=None):
         if body is None:
             raise ValueError('missing_markdoc_tables')
         return _google_markdoc(unescape(body.group(1)), checked_at)
-    document = _Document(min(deadline, time.monotonic() + 5) if deadline is not None else time.monotonic() + 5)
+    expires = time.monotonic() + 5
+    parser = _UpstageDocument if name == 'upstage' else _Document
+    document = parser(min(deadline, expires) if deadline is not None else expires)
     document.check()
     for start in range(0, len(text), 16384):
         document.check()
@@ -655,6 +700,6 @@ def parse(name, payload, checked_at, deadline=None):
     if document.table is not None or document.cell is not None or document.paragraph is not None or document.heading is not None:
         raise ValueError('incomplete_document')
     result = {'deepseek': _deepseek, 'opencode': _opencode, 'thehive': _hive,
-              'google': _google}[name](document, checked_at)
+              'google': _google, 'upstage': _upstage}[name](document, checked_at)
     document.check()
     return result

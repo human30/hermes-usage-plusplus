@@ -93,6 +93,18 @@ def group_key(model):
     return canonical_model(model).casefold()
 
 
+def verified_argon_search_sql(usage_cols, session_cols):
+    """Predicate for a generic billing row with a matching AIStudio2API route.
+
+    SQL references the fixed aliases u and s; never copy URL values into output.
+    """
+    if 'billing_base_url' not in usage_cols or not {'billing_provider', 'billing_base_url'} <= session_cols:
+        return '0'
+    return ("lower(u.model)='gemini-4-argon-search' AND u.billing_provider='custom' "
+            "AND s.billing_provider='aistudio2api' AND trim(u.billing_base_url)!='' "
+            "AND u.billing_base_url=s.billing_base_url")
+
+
 def open_readonly(path: Path):
     con = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=0.25)
     con.row_factory = sqlite3.Row
@@ -179,9 +191,12 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
                 con.create_function('group_key', 1, group_key, deterministic=True)
                 con.create_function('canonical_provider', 4, canonical_provider, deterministic=True)
                 session_cols = {r[1] for r in con.execute('PRAGMA table_info(sessions)').fetchall()}
+                usage_cols = {r[1] for r in con.execute('PRAGMA table_info(session_model_usage)')}
                 s_p = "s.billing_provider" if "billing_provider" in session_cols else ("s.model_provider" if "model_provider" in session_cols else "''")
                 s_url = "s.billing_base_url" if "billing_base_url" in session_cols else "''"
-                provider_col = f"canonical_provider(u.billing_provider, {s_p}, {s_url}, u.model)"
+                verified = verified_argon_search_sql(usage_cols, session_cols)
+                provider_col = (f"CASE WHEN {verified} THEN 'aistudio2api' "
+                                f"ELSE canonical_provider(u.billing_provider, {s_p}, {s_url}, u.model) END")
                 sql = f'''SELECT COALESCE(MAX(CASE WHEN canonical_model(u.model)=u.model THEN u.model END),
                         canonical_model(MAX(u.model))) AS model,
                     {provider_col} AS provider,
@@ -220,9 +235,12 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
                     try:
                         con.execute(f'ATTACH DATABASE ? AS {alias}', (db_path.resolve().as_uri() + '?mode=ro',))
                         cols = {r[1] for r in con.execute(f'PRAGMA {alias}.table_info(sessions)').fetchall()}
+                        usage_cols = {r[1] for r in con.execute(f'PRAGMA {alias}.table_info(session_model_usage)')}
                         s_p = f"{alias}.s.billing_provider" if "billing_provider" in cols else (f"{alias}.s.model_provider" if "model_provider" in cols else "''")
                         s_url = f"{alias}.s.billing_base_url" if "billing_base_url" in cols else "''"
-                        p_col = f"canonical_provider(u.billing_provider, {s_p}, {s_url}, u.model)"
+                        verified = verified_argon_search_sql(usage_cols, cols)
+                        p_col = (f"CASE WHEN {verified} THEN 'aistudio2api' "
+                                 f"ELSE canonical_provider(u.billing_provider, {s_p}, {s_url}, u.model) END")
                         subqueries.append(f'''SELECT u.model, {p_col} AS provider, u.billing_mode,
                                                      ('{alias}:' || u.session_id) AS session_id,
                                                      u.api_call_count, u.task, u.cost_status,
@@ -296,6 +314,8 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
             row['pricing_provider'] = getattr(entry, 'provider', None)
             row['pricing_model'] = getattr(entry, 'model', None)
             row['pricing_reference_adjustments'] = list(getattr(entry, 'reference_adjustments', []))
+    if any('search_grounding' in row['pricing_reference_adjustments'] for row in models):
+        warnings.append('Gemini Search API 환산액은 토큰 단가 기준이며 Google 검색 요금은 포함하지 않습니다.')
     totals: dict[str, Any] = {key: sum(m[key] for m in models) for key in ('api_calls', 'input_tokens', 'output_tokens', 'prompt_tokens', 'cache_read_tokens')}
     priced = [m['api_value_usd'] for m in models if m['api_value_usd'] is not None]
     totals.update(api_value_usd=sum(priced) if priced else None, priced_models=len(priced), models=len(models))

@@ -28,9 +28,10 @@ REPORT_NAME = 'coverage.json'
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pricing_catalog  # noqa: E402  (sibling module, stdlib-only)
+from usage_core import verified_argon_search_sql  # noqa: E402
 
 
-def observed_models(home):
+def observed_models(home, *, include_route=False):
     """Distinct (provider, model) pairs this home has billed, most used first."""
     database = Path(home) / 'state.db'
     if not database.is_file():
@@ -43,17 +44,24 @@ def observed_models(home):
         con.execute('PRAGMA query_only=ON')
         deadline = time.monotonic() + QUERY_BUDGET_SECONDS
         con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+        session_cols = {r[1] for r in con.execute('PRAGMA table_info(sessions)')}
+        usage_cols = {r[1] for r in con.execute('PRAGMA table_info(session_model_usage)')}
+        verified = verified_argon_search_sql(usage_cols, session_cols) if include_route else '0'
+        join = 'LEFT JOIN sessions s ON s.id=u.session_id' if verified != '0' else ''
         rows = con.execute(
-            'SELECT billing_provider, model FROM session_model_usage '
-            'WHERE model IS NOT NULL AND model != "" '
-            'GROUP BY billing_provider, model '
-            'ORDER BY SUM(COALESCE(api_call_count, 0)) DESC, model LIMIT ?',
+            f'''SELECT u.billing_provider, u.model, MIN(CASE WHEN {verified} THEN 1 ELSE 0 END)
+                FROM session_model_usage u {join}
+                WHERE u.model IS NOT NULL AND u.model != ''
+                GROUP BY u.billing_provider, u.model
+                ORDER BY SUM(COALESCE(u.api_call_count, 0)) DESC, u.model LIMIT ?''',
             (MAX_MODELS,)).fetchall()
     except sqlite3.Error:
         return []
     finally:
         con.close()
-    return [(str(provider or ''), str(model)) for provider, model in rows]
+    if include_route:
+        return [(str(provider or ''), str(model), bool(verified)) for provider, model, verified in rows]
+    return [(str(provider or ''), str(model)) for provider, model, _ in rows]
 
 
 def official_reference():
@@ -80,14 +88,15 @@ def audit(pairs, snapshot, reference=None):
     """Coverage for this home: which observed models resolve to a tariff."""
     reference_price, canonical_model = reference or (None, None)
     missing = []
-    for provider, model in pairs:
-        entry = snapshot.lookup_price(provider, model)
+    for provider, model, *route in pairs:
+        lookup_provider = 'aistudio2api' if route and route[0] else provider
+        entry = snapshot.lookup_price(lookup_provider, model)
         canonical = canonical_model(model) if canonical_model is not None else None
         if entry is None and canonical and canonical != model:
-            entry = snapshot.lookup_price(provider, canonical)
+            entry = snapshot.lookup_price(lookup_provider, canonical)
         if entry is None and reference_price is not None:
             try:
-                entry = reference_price(provider, canonical or model)
+                entry = reference_price(lookup_provider, canonical or model)
             except Exception:  # noqa: BLE001 - a reference failure is not a priced model
                 entry = None
         if entry is None:
@@ -133,7 +142,7 @@ def report(home, *, refresh=True):
         pricing_catalog.refresh_prices(home)
     status = pricing_catalog.status(home)
     snapshot = pricing_catalog.PriceSnapshot(home)
-    pairs = observed_models(home)
+    pairs = observed_models(home, include_route=True)
     reference = official_reference()
     missing = audit(pairs, snapshot, reference)
     result = {

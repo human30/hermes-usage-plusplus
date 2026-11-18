@@ -106,11 +106,40 @@ def hive_page(label='DeepSeek-V4.1-Flash-1017', discounted=True, labels=None, st
         '<h3>Large Language Models</h3><a>nav</a>'
 
 
+def upstage_page():
+    return ('<nav>Solar Mini 4 Price $999/1M tokens Input Token</nav>'
+            '<main><span>Solar Mini 4</span><div>Price <span>$<!-- -->1.25<!-- -->/1M tokens</span>'
+            '<span>Input Token</span></div><div>Price <span>$5.00/1M tokens</span>'
+            '<span>Output Token</span></div><div>Price <span>$0.125/1M tokens</span>'
+            '<span>Cached Token</span></div><span>Versions</span><span>solar-mini4-260922</span>'
+            '<div>Alias: <!-- -->solar-mini4</div></main>')
+
+
 class ExtraTests(unittest.TestCase):
     def module(self):
         self.assertIsNotNone(importlib.util.find_spec('pricing_extra'), 'pricing_extra missing')
         import pricing_extra
         return pricing_extra
+
+    def test_upstage_parses_only_official_model_cards(self):
+        p = self.module()
+        rows, stats = p.parse('upstage', upstage_page(), 1000)
+        self.assertEqual(stats, {'model_count': 1, 'skipped_count': 0})
+        row, = rows
+        self.assertEqual((row['provider'], row['model']), ('upstage', 'solar-mini4'))
+        self.assertEqual([row[f] for f in p.RATE_FIELDS], ['1.25', '5.00', '0.125', None])
+        self.assertIsNone(row['request_cost'])
+        self.assertTrue(row['source'].startswith(p.SOURCES['upstage'] + ' | '))
+
+    def test_upstage_rejects_changed_price_card_contract(self):
+        p = self.module()
+        for old, new in [('1.25', 'USD 1.25'), ('$5.00', '€5.00'), ('1M tokens', '1K tokens'),
+                         ('Cached Token', 'Output Token'), ('Cached Token', 'Unknown Token'),
+                         ('Alias: <!-- -->solar-mini4', 'Alias: solar-mini-next'),
+                         ('<main>', '<aside>'), ('<span>Solar Mini 4</span>', '<span>Solar Mini 5</span>'),
+                         ('<span>Cached Token</span>', '<span>Cached Token</span>Price $9/1M tokens')]:
+            with self.subTest(old=old, new=new), self.assertRaises(ValueError):
+                p.parse('upstage', upstage_page().replace(old, new), 1000)
 
     def test_deepseek_spans_peak_reference_and_exact_versions(self):
         p = self.module()

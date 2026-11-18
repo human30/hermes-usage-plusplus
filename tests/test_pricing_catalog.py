@@ -136,6 +136,44 @@ class CatalogTests(unittest.TestCase):
             self.assertIn('free_route', entry.reference_adjustments)
         self.assertIsNone(p.lookup_price(self.home, 'nous', 'vendor/no-owner:free'))
 
+    def test_solar_mini_free_route_uses_owner_tariff_but_paid_route_wins(self):
+        from test_pricing_extra import upstage_page
+        p = self.module()
+        p.refresh_prices(self.home, sources={'upstage': upstage_page(), 'nous': catalog([
+            model(name='upstage/solar-mini4:free', prompt='0', completion='0'),
+            model(name='upstage/solar-mini4', prompt='0.000009', completion='0.000010')])})
+        snap = p.PriceSnapshot(self.home)
+        paid = snap.lookup_price('nous', 'upstage/solar-mini4')
+        assert paid is not None
+        self.assertEqual((paid.provider, paid.pricing_basis, paid.input_cost_per_million),
+                         ('nous', 'route', Decimal('9')))
+        free = snap.lookup_price('nous', 'upstage/solar-mini4:free')
+        assert free is not None
+        self.assertEqual((free.provider, free.model, free.pricing_basis),
+                         ('upstage', 'solar-mini4', 'native_reference'))
+        self.assertEqual((free.input_cost_per_million, free.output_cost_per_million,
+                          free.cache_read_cost_per_million), (Decimal('1.25'), Decimal('5'), Decimal('0.125')))
+        self.assertEqual(free.reference_adjustments, ['free_route'])
+        self.assertIsNone(snap.lookup_price('nous', 'upstage/solar-mini4-unknown:free'))
+
+    def test_argon_search_uses_only_official_token_tariff_for_known_proxy_labels(self):
+        from test_pricing_extra import google_page
+        p = self.module()
+        p.refresh_prices(self.home, sources={'google': google_page()})
+        snap = p.PriceSnapshot(self.home)
+        price = snap.lookup_price('aistudio2api', 'gemini-4-argon-search')
+        assert price is not None
+        self.assertEqual((price.provider, price.model, price.pricing_basis),
+                         ('google', 'gemini-4-argon', 'native_reference'))
+        self.assertEqual(price.requested_model, 'gemini-4-argon-search')
+        self.assertIn('search_grounding', price.reference_adjustments)
+        self.assertIn('Google Search fees excluded', price.source)
+        self.assertIsNone(price.request_cost)
+        self.assertIsNone(snap.lookup_price('google', 'gemini-4-argon-search'))
+        self.assertIsNone(snap.lookup_price('custom', 'gemini-4-argon-search'))
+        self.assertIsNone(snap.lookup_price('custom', 'gemini-2.5-flash-search'))
+        self.assertIsNone(snap.lookup_price('custom', 'gemini-4-argon-search-unknown'))
+
     def test_nested_transport_and_effort_variants_use_unique_owner_reference(self):
         from test_pricing_extra import deepseek_page, google_page
         p = self.module()

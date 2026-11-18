@@ -734,6 +734,7 @@ _GPT_SUFFIX_RE = re.compile(r'(?:--?fast|-[1-9][0-9]*(?:k|m)|-' + _EFFORT_PAT + 
 _GEMINI_SUFFIX_RE = re.compile(r'-' + _EFFORT_PAT + r'$')
 _CLAUDE_SUFFIX_RE = re.compile(r'-(?:thinking|' + _EFFORT_PAT[3:] + r'$')
 _DEEPSEEK_V41_FLASH_RE = re.compile(r'DeepSeek-V4\.1-Flash(?:-\d{4})?')
+_MODEL_OWNERS = frozenset({'openai', 'anthropic', 'google', 'zai', 'stepfun', 'meta', 'deepseek', 'upstage'})
 
 
 class PriceSnapshot:
@@ -749,12 +750,12 @@ class PriceSnapshot:
         self._fold_route = {}
         self._thehive_encoded = {}
         self._owner_rows = []
-        owners = {'openai', 'anthropic', 'google', 'zai', 'stepfun', 'meta', 'deepseek'}
+
         for r in self._data['prices']:
             p, m = r['provider'], r['model']
             self._exact_route[(p, m)] = r
             self._fold_route.setdefault((p, m.casefold()), []).append(r)
-            if p in owners:
+            if p in _MODEL_OWNERS:
                 self._owner_rows.append(r)
             if p == 'thehive':
                 self._thehive_encoded.setdefault(m.replace('/', '-').casefold(), []).append(r)
@@ -807,7 +808,7 @@ def _route_match(rows, provider, model):
 
 
 def _native_reference(rows, model):
-    owners = {'openai', 'anthropic', 'google', 'zai', 'stepfun', 'meta', 'deepseek'}
+    owners = _MODEL_OWNERS
     wrappers = {'opencode', 'opencode-go', 'opencodex', 'google-antigravity',
                 'aistudio', 'thehive', 'infron'}
     namespaces = {'zai-org': 'zai', 'deepseek-ai': 'deepseek'}
@@ -917,6 +918,14 @@ def _lookup_price(rows, provider: str, model: str, *, native_only=False, index=N
     if row is None:
         candidate_rows = index._owner_rows if index is not None else rows
         row, native_adjustments = _native_reference(candidate_rows, model)
+        if (row is None and requested == 'aistudio2api'
+                and model.casefold() == 'gemini-4-argon-search'):
+            # This proxy label adds Search to Argon (AIStudio2API PR #32).
+            # Google prices grounding per search query, not per model API call.
+            matches = _native_matches([r for r in candidate_rows if r['provider'] == 'google'],
+                                      'gemini-4-argon')
+            if len(matches) == 1:
+                row, native_adjustments = matches[0], ['search_grounding']
         if row is None:
             return None
         adjustments.extend(native_adjustments)
@@ -928,6 +937,9 @@ def _lookup_price(rows, provider: str, model: str, *, native_only=False, index=N
                  requested_model=model, reference_adjustments=adjustments)
     if 'standard_variant' in adjustments:
         entry['source'] += ' | standard model API reference; variant-specific billing not reproduced'
+    if 'search_grounding' in adjustments:
+        entry['request_cost'] = None
+        entry['source'] += ' | standard token tariff only; Google Search fees excluded'
     if 'free_route' in adjustments:
         entry['source'] += ' | free route valued at model-owner API tariff, not free-route billing'
     if basis == 'provider_reference':

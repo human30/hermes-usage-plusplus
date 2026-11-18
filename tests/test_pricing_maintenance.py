@@ -88,6 +88,39 @@ class MaintenanceTests(unittest.TestCase):
             p.report(self.home, refresh=True)
             refresh.assert_called_once()
 
+    def test_argon_search_custom_needs_matching_proxy_route_in_audit_and_summary(self):
+        from test_pricing_extra import google_page
+        from usage_core import build_summary
+        from contextlib import closing
+
+        name = 'gemini-4-argon-search'
+        p = self.module()
+        write_usage(self.home, [('custom', name, 1), ('aistudio2api', name, 1)])
+        with closing(sqlite3.connect(self.home / 'state.db')) as con, con:
+            con.execute('ALTER TABLE sessions ADD billing_provider TEXT')
+            con.execute('ALTER TABLE sessions ADD billing_base_url TEXT')
+            con.execute('ALTER TABLE session_model_usage ADD billing_base_url TEXT')
+            con.execute("UPDATE sessions SET billing_provider='aistudio2api', billing_base_url='route-a'")
+            con.execute("UPDATE session_model_usage SET billing_base_url='route-a'")
+        p.pricing_catalog.refresh_prices(self.home, sources={'google': google_page()})
+        self.assertEqual(p.report(self.home, refresh=False)['priced'], 2)
+        snap = p.pricing_catalog.PriceSnapshot(self.home)
+        summary = build_summary(self.home, 1, now=1000010, price_lookup=snap.lookup_price)
+        row, = summary['models']
+        self.assertEqual((row['provider'], row['model'], row['api_calls']), ('aistudio2api', name, 2))
+        self.assertEqual(row['pricing_reference_adjustments'], ['search_grounding'])
+        self.assertTrue(any('Google 검색 요금은 포함하지 않습니다' in w for w in summary['warnings']))
+
+        with closing(sqlite3.connect(self.home / 'state.db')) as con, con:
+            con.execute("INSERT INTO session_model_usage SELECT session_id, model, billing_provider, "
+                        "billing_mode, task, api_call_count, input_tokens, output_tokens, cache_read_tokens, "
+                        "cache_write_tokens, reasoning_tokens, estimated_cost_usd, actual_cost_usd, cost_status, "
+                        "'route-b' FROM session_model_usage WHERE billing_provider='custom'")
+        result = p.report(self.home, refresh=False)
+        self.assertEqual(result['missing'], [{'provider': 'custom', 'model': name}])
+        summary = build_summary(self.home, 1, now=1000010, price_lookup=snap.lookup_price)
+        self.assertEqual([row['api_calls'] for row in summary['models'] if row['api_value_usd'] is not None], [2])
+
     def test_run_exit_codes_cover_complete_incomplete_and_unrunnable(self):
         p = self.module()
         good = Path(self.tmp.name) / 'good'
