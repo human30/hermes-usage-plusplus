@@ -43,6 +43,9 @@ MAX_CACHE_BYTES = 16 * 1024 * 1024
 TOTAL_BUDGET_SECONDS = 55
 FETCH_BUDGET_SECONDS = 40
 SOURCE_PROCESS_SECONDS = 12
+# StepFun's official HTML can stream for ~18s despite fast response headers.
+# Keep its worker bounded by the shared fetch deadline and the same socket limits.
+SOURCE_PROCESS_OVERRIDES = {'stepfun': 24}
 ERROR_CODES = {'source_failed', 'schema_error', 'timeout', 'response_too_large', 'transport_error'}
 # Sources served as JSON rather than HTML.
 JSON_SOURCES = {'nous', 'openrouter'} | set(EXTRA_JSON_SOURCES)
@@ -137,7 +140,7 @@ def _fetch_sources(deadline):
     import contextlib
 
     workers, results = {}, {}
-    worker_deadline = min(deadline, time.monotonic() + SOURCE_PROCESS_SECONDS)
+    started = time.monotonic()
     try:
         for name in SOURCES:
             if time.monotonic() >= deadline:
@@ -154,6 +157,7 @@ def _fetch_sources(deadline):
         def _collect(item):
             name, worker = item
             try:
+                worker_deadline = min(deadline, started + SOURCE_PROCESS_OVERRIDES.get(name, SOURCE_PROCESS_SECONDS))
                 remaining = max(0.05, worker_deadline - time.monotonic())
                 payload, _ = worker.communicate(timeout=remaining)
                 if worker.returncode:

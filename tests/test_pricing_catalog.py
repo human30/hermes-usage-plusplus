@@ -880,8 +880,42 @@ class CatalogTests(unittest.TestCase):
         self.assertIsInstance(payloads['nous'], Exception)
         self.assertIsInstance(payloads['openrouter'], bytes)
         self.assertLessEqual(p.TOTAL_BUDGET_SECONDS, 60)
-        for worker in workers:
-            self.assertLessEqual(worker.communicate.call_args_list[0].kwargs['timeout'], p.SOURCE_PROCESS_SECONDS)
+        for name, worker in zip(p.SOURCES, workers):
+            limit = p.SOURCE_PROCESS_OVERRIDES.get(name, p.SOURCE_PROCESS_SECONDS)
+            self.assertLessEqual(worker.communicate.call_args_list[0].kwargs['timeout'], limit)
+
+    def test_stepfun_gets_more_body_time_without_extending_shared_fetch_deadline(self):
+        from unittest.mock import MagicMock, patch
+
+        p = self.module()
+        for deadline, stepfun_limit in [(140, 24), (117, 17)]:
+            with self.subTest(deadline=deadline):
+                workers = {name: MagicMock(returncode=0) for name in ('nous', 'stepfun')}
+                workers['nous'].communicate.return_value = (b'nous', None)
+
+                def stepfun_communicate(*, timeout):
+                    if workers['stepfun'].kill.called:
+                        return b'', None
+                    if timeout < 18:
+                        raise p.subprocess.TimeoutExpired('fetch', timeout)
+                    return b'stepfun', None
+
+                workers['stepfun'].communicate.side_effect = stepfun_communicate
+                with (patch.object(p, 'SOURCES', {name: p.SOURCES[name] for name in workers}),
+                      patch.object(p.subprocess, 'Popen', side_effect=lambda args, **kw: workers[args[-1]]),
+                      patch.object(p.time, 'monotonic', return_value=100)):
+                    payloads = p._fetch_sources(deadline)
+
+                self.assertEqual(workers['nous'].communicate.call_args.kwargs['timeout'], 12)
+                self.assertEqual(workers['stepfun'].communicate.call_args_list[0].kwargs['timeout'],
+                                 stepfun_limit)
+                self.assertEqual(payloads['nous'], b'nous')
+                if deadline == 140:
+                    self.assertEqual(payloads['stepfun'], b'stepfun')
+                    workers['stepfun'].kill.assert_not_called()
+                else:
+                    self.assertEqual(payloads['stepfun'].code, 'timeout')
+                    workers['stepfun'].kill.assert_called_once_with()
 
     def test_openrouter_dynamic_route_negative_sentinel_is_unknown_not_a_negative_price(self):
         p = self.module()

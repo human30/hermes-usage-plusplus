@@ -88,6 +88,43 @@ class MaintenanceTests(unittest.TestCase):
             p.report(self.home, refresh=True)
             refresh.assert_called_once()
 
+    def test_neon_uses_google_standard_reference_for_web2api(self):
+        from decimal import Decimal
+        from html import escape
+
+        p = self.module()
+        model = 'gemini-4-neon'
+        route = 'gemini-web2api'
+        write_usage(self.home, [(route, model, 1)])
+        markdoc = (
+            '## Gemini 4 Neon {% id="gemini-4-neon" %}\n'
+            '{% tab title="Standard" %}\n{% table %}\n'
+            '* Feature\n* Free Tier\n* Paid Tier, per 1M tokens in USD\n'
+            '---\n* Input price\n* Not available\n* $3.00\n'
+            '---\n* Output price (including thinking tokens)\n* Not available\n* $15.00\n'
+            '---\n* Context caching price\n* Not available\n* $0.15\n'
+            '  Implicit caching only (explicit caching is not supported).\n'
+            '{% /table %}\n{% /tab %}\n'
+            '{% tab title="Batch" %}\n{% table %}\n'
+            '* Feature\n* Free Tier\n* Paid Tier, per 1M tokens in USD\n'
+            '---\n* Input price\n* Not available\n* $1.50\n'
+            '---\n* Output price (including thinking tokens)\n* Not available\n* $7.50\n'
+            '{% /table %}\n{% /tab %}\n'
+        )
+        payload = '<pre>' + escape(markdoc) + '</pre>'
+        status = p.pricing_catalog.refresh_prices(self.home, sources={'google': payload})
+        self.assertEqual(status['sources']['google']['status'], 'ok')
+        self.assertTrue(p.report(self.home, refresh=False)['complete'])
+        snap = p.pricing_catalog.PriceSnapshot(self.home)
+        price = snap.lookup_price(route, model)
+        assert price is not None
+        self.assertEqual((price.provider, price.model, price.pricing_basis),
+                         ('google', model, 'native_reference'))
+        self.assertEqual((price.input_cost_per_million, price.output_cost_per_million,
+                          price.cache_read_cost_per_million, price.request_cost),
+                         (Decimal('3.00'), Decimal('15.00'), Decimal('0.15'), None))
+        self.assertIsNone(snap.lookup_price(route, model + '-unverified'))
+
     def test_argon_search_custom_needs_matching_proxy_route_in_audit_and_summary(self):
         from test_pricing_extra import google_page
         from usage_core import build_summary
