@@ -72,7 +72,7 @@ META_MODELS = {
                            'muse-spark-1.3': 'standard',
                            'muse-spark-1.2-contributor': 'contributor',
                            'muse-spark-1.3-contributor': 'contributor'},
-    'muse-ember-pricing': {'muse-ember-1.0': 'tiered'},
+    'muse-ember-pricing': {'muse-ember-1.0': 'tiered', 'muse-ember-1.1': 'standard'},
 }
 
 
@@ -209,7 +209,7 @@ def _read(home):
         for row in data['prices']:
             name = row['source_id']
             pair = (name, row['model'])
-            if (name not in SOURCES or row['provider'] != name or pair in seen
+            if (name not in SOURCES or row['provider'] != ('upstage' if name == 'upstage45' else name) or pair in seen
                     or not row['source'].startswith(SOURCES[name] + ' | ')):
                 raise ValueError('invalid_provenance')
             seen.add(pair)
@@ -545,11 +545,19 @@ def _parse_meta(document, checked_at):
             continue
         mentioned = [(model, mode) for model, mode in sorted(supported.items())
                      if _mentions(table.get('intro'), model)]
+        if table.get('heading') == 'muse-ember-pricing' and len(mentioned) > 1:
+            # The section names both Ember versions before two separate tariffs.
+            # Bind only to the local version caption nearest this table.
+            captions = re.findall(r'Muse Ember (1\.[01]) \( (muse-ember-1\.[01]) \) (rates:|has two price tiers,)',
+                                  ' '.join(table['intro'].split()))
+            if not captions or captions[-1][1] != 'muse-ember-' + captions[-1][0]:
+                raise ValueError('ambiguous_ember_version')
+            mentioned = [(captions[-1][1], supported[captions[-1][1]])]
         if not mentioned:
             continue
         columns = {label: index for index, label in enumerate(cells[0])
                    if label in META_MODES.values()}
-        if not columns:
+        if not columns or len(set(cells[0])) != len(cells[0]):
             raise ValueError('changed_native_modes')
         width = len(cells[0])
         values = {}
@@ -614,7 +622,7 @@ def _parse_native_table(name, document, checked_at):
         if not cells or cells[0] != headers:
             continue
         labels = {'GLM-5.3-Flash'} if name == 'zai' else {
-            'step-5-preview', 'step-3.7-flash', 'step-3.5-flash',
+            'step-5', 'step-5-preview', 'step-3.7-flash', 'step-3.5-flash',
             'step-3.5-flash-2603', 'step-1o-turbo-vision'}
         for r in cells[1:]:
             if not r or r[0] not in labels:
@@ -645,11 +653,11 @@ def _parse_native_table(name, document, checked_at):
         condition = 'Model-owner official USD/1M token API reference; tools/storage excluded; not billed'
         row = _row(name, model, checked_at, condition)
         row.update(input_cost_per_million=rates[0], cache_read_cost_per_million=rates[1], output_cost_per_million=rates[2])
-        if name == 'stepfun' and model == 'step-5-preview':
-            if not any(re.match(
-                    r'For step-5-preview\s*, the cache-miss input price includes '
-                    r'writing new content to the cache\.(?=\s|$)', paragraph)
-                    for paragraph in document.paragraphs):
+        if name == 'stepfun' and model in ('step-5', 'step-5-preview'):
+            if not any(match and model in match[1].split(' and ') for match in (
+                    re.match(r'For (step-5(?: and step-5-preview)?|step-5-preview)\s*, '
+                             r'the cache-miss input price includes writing new content to the cache\.(?=\s|$)',
+                             paragraph) for paragraph in document.paragraphs)):
                 raise ValueError('unverified_write_semantics')
             row['cache_write_cost_per_million'] = rates[0]
             row['source'] += '; cache writes included in cache-miss input price'

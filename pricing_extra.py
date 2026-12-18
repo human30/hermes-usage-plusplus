@@ -19,6 +19,7 @@ SOURCES = {
     'thehive': 'https://thehive.ai/pricing',
     'google': 'https://ai.google.dev/gemini-api/docs/pricing',
     'upstage': 'https://console.upstage.ai/docs/models/solar-mini-4',
+    'upstage45': 'https://console.upstage.ai/docs/models/solar-mini-4-5',
     'river': 'https://console.river.ai/api/public/pricing',
 }
 JSON_SOURCES = frozenset({'river'})
@@ -49,6 +50,8 @@ ROUTE_ALIASES = {}  # No official evidence of cross-version Hive equivalence.
 # Standard USD/1M-token table are mapped; media/audio/TTS/Live/embedding sections
 # and their per-image/per-second or per-minute rates are deliberately excluded.
 GOOGLE_MODEL_SECTIONS = {
+    'gemini-4-carbon': 'gemini-4-carbon',
+    'gemini-helium': 'gemini-helium',
     'gemini-4-neon': 'gemini-4-neon',
     'gemini-4-hydrogen': 'gemini-4-hydrogen',
     'gemini-4-argon': 'gemini-4-argon',
@@ -143,6 +146,7 @@ class _Document(HTMLParser):
             self.section_start = len(self.text)
         if tag == 'h2':
             self.section_h2 = attrs.get('id')
+            self.section_h3 = None
         elif tag == 'h3':
             self.section_h3 = attrs.get('id')
         if tag == 'table':
@@ -563,6 +567,30 @@ MARKDOC_CELL = re.compile(r'^ {0,3}\* (.*)$')
 MARKDOC_TAG = re.compile(r'\{%.*?%\}')
 
 
+def _markdown_standard_tables(text, deadline):
+    """AI Studio also serves Markdown with embedded, escaped HTML tables."""
+    document = _Document(deadline)
+    section = previous = None
+    for line in text.splitlines():
+        document.check()
+        if document.table is not None:
+            document.feed(line + '\n')
+            continue
+        if line.startswith('#'):
+            match = re.fullmatch(r'## .+ \{#([a-z0-9.-]+)\}', line)
+            section = match[1] if match else None
+        elif (section in GOOGLE_MODEL_SECTIONS and previous == 'Standard'
+              and line.lstrip().startswith('<table>')):
+            document.section_h2, document.section_h3 = section, 'standard'
+            document.feed(line + '\n')
+        if line.strip():
+            previous = line.strip()
+    document.close()
+    if document.table is not None or document.cell is not None:
+        raise ValueError('incomplete_document')
+    return document
+
+
 def _markdoc_tables(text):
     """(section id, tab title, grid) for every Markdoc table, in document order.
 
@@ -651,22 +679,37 @@ UPSTAGE_FIELDS = {'Input Token': 'input_cost_per_million',
                   'Cached Token': 'cache_read_cost_per_million'}
 
 
-def _upstage(document, checked_at):
+def _upstage(document, checked_at, source):
     text = _clean(' '.join(document.text))
-    _, title, detail = text.partition('Solar Mini 4 ')
+    title = 'Solar Mini 4.5' if source == 'upstage45' else 'Solar Mini 4'
+    _, found, detail = text.partition(title + ' ')
     before_versions, versions, version_detail = detail.partition(' Versions ')
     if (document.main_count != 1 or any(tag == 'main' for tag, _ in document.stack)
-            or not title or not versions
-            or not re.match(r'solar-mini4-[0-9]{6} Alias: solar-mini4(?: |$)', version_detail)):
+            or not found or not versions):
+        raise ValueError('unknown_model_section')
+    if source == 'upstage45' and re.match(r'solar-mini-4-5-\d{6} Alias: solar-mini-4-5(?: |$)', version_detail):
+        models = ['solar-mini-4-5', version_detail.split()[0]]
+        if 'Requests to solar-mini-4-5-preview and the solar-mini-4 alias are automatically routed to this version' in version_detail:
+            models.extend(('solar-mini-4-5-preview', 'solar-mini-4', 'solar-mini4'))
+    elif source == 'upstage' and re.match(r'solar-mini4-\d{6} Alias: solar-mini4(?: |$)', version_detail):
+        models = ['solar-mini4']
+    elif source == 'upstage' and version_detail.startswith('solar-mini-4-260922 Released on 2026-09-22 '):
+        # The undated aliases now route to 4.5. Only this pinned ID uses 4's cards.
+        models = ['solar-mini-4-260922']
+    else:
         raise ValueError('unknown_model_section')
     cards = UPSTAGE_CARD.findall(before_versions)
     if (len(cards) != len(UPSTAGE_FIELDS) or {label for _, label in cards} != UPSTAGE_FIELDS.keys()
             or len(re.findall(r'\bPrice\b', before_versions)) != len(cards)
             or FOREIGN_CURRENCY.search(before_versions)):
         raise ValueError('unknown_price_card')
-    row = _row('upstage', 'solar-mini4', checked_at, 'Solar Mini 4 model detail; USD/1M tokens')
-    row.update({UPSTAGE_FIELDS[label]: _price('$' + rate) for rate, label in cards})
-    return [row], {'model_count': 1, 'skipped_count': 0}
+    rates = {UPSTAGE_FIELDS[label]: _price('$' + rate) for rate, label in cards}
+    rows = []
+    for model in models:
+        row = _row(source, model, checked_at, f'{title} advertised price cards, USD/1M tokens')
+        row.update(provider='upstage', **rates)
+        rows.append(row)
+    return rows, {'model_count': len(rows), 'skipped_count': 0}
 
 
 def parse(name, payload, checked_at, deadline=None):
@@ -690,7 +733,13 @@ def parse(name, payload, checked_at, deadline=None):
             raise ValueError('missing_markdoc_tables')
         return _google_markdoc(unescape(body.group(1)), checked_at)
     expires = time.monotonic() + 5
-    parser = _UpstageDocument if name == 'upstage' else _Document
+    if name == 'google' and '&lt;table&gt;' in text and '<table' not in text.lower():
+        body = MARKDOC_PRE.search(text)
+        if body is None:
+            raise ValueError('missing_markdown_tables')
+        document = _markdown_standard_tables(unescape(body.group(1)), min(deadline, expires) if deadline is not None else expires)
+        return _google(document, checked_at)
+    parser = _UpstageDocument if name in ('upstage', 'upstage45') else _Document
     document = parser(min(deadline, expires) if deadline is not None else expires)
     document.check()
     for start in range(0, len(text), 16384):
@@ -700,7 +749,9 @@ def parse(name, payload, checked_at, deadline=None):
     document.check()
     if document.table is not None or document.cell is not None or document.paragraph is not None or document.heading is not None:
         raise ValueError('incomplete_document')
+    if name in ('upstage', 'upstage45'):
+        return _upstage(document, checked_at, name)
     result = {'deepseek': _deepseek, 'opencode': _opencode, 'thehive': _hive,
-              'google': _google, 'upstage': _upstage}[name](document, checked_at)
+              'google': _google}[name](document, checked_at)
     document.check()
     return result
