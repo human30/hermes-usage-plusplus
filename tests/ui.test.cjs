@@ -276,6 +276,9 @@ test('both surfaces provide scoped responsive hierarchy without hiding financial
       assert.equal(styles.length, 1, 'one constant stylesheet, not per-row styles');
       const css = styles[0].textContent;
       for (const token of ['--ui-text-primary', '--ui-text-secondary', '--ui-stroke-secondary', '--ui-accent', '--color-foreground', '--vscode-foreground']) assert.ok(css.includes(token));
+      // Hermes Teal on a light OS defines card-foreground, but no color-foreground.
+      assert.match(css, /--up-text:.*var\(--color-card-foreground, currentColor\)/);
+      assert.doesNotMatch(css, /CanvasText/);
       assert.match(css, /font-family:\s*inherit/);
       assert.match(css, /font-variant-numeric:\s*tabular-nums/);
       assert.match(css, /:focus-visible/);

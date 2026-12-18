@@ -36,7 +36,7 @@ const date = v => {
 };
 const usageCSS = `
 .usage-plus {
-  --up-text: var(--ui-text-primary, var(--color-foreground, var(--vscode-foreground, CanvasText)));
+  --up-text: var(--ui-text-primary, var(--color-foreground, var(--vscode-foreground, var(--color-card-foreground, currentColor))));
   --up-muted: var(--ui-text-secondary, var(--color-muted-foreground, var(--vscode-descriptionForeground, GrayText)));
   --up-line: var(--ui-stroke-secondary, var(--color-border, var(--vscode-panel-border, ButtonBorder)));
   --up-accent: var(--ui-accent, var(--color-primary, var(--vscode-focusBorder, Highlight)));
