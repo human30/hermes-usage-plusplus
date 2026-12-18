@@ -286,7 +286,7 @@ function DesktopUsage({ ctx }) {
   return h(UsageView, { days, setDays, summary, accounts, refresh });
 }
 export default {
-  id: 'usage-plus', name: 'Usage+', version: '0.2.0', defaultEnabled: true,
+  id: 'usage-plus', name: 'Usage+', version: '0.2.1', defaultEnabled: true,
   register(ctx) {
     ctx.registerMany([
       { id: 'page', area: ROUTES_AREA, data: { path: '/usage-plus' }, render: () => h(UsageBoundary, null, h(DesktopUsage, { ctx })) },

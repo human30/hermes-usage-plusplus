@@ -6,11 +6,11 @@ Hermes용 사용량·계정 한도 플러그인. 코어 수정 없이 웹 Dashbo
 
 - **모델별 사용량**은 제공자와 결제 방식이 달라도 모델당 한 행으로 표시합니다. 여러 제공자를 쓴 모델은 **제공자 N곳 펼치기**를 눌러 호출 수, 토큰, 금액, 속도를 비교할 수 있습니다.
 - 같은 프로필의 한 세션에서 같은 모델을 여러 제공자로 호출해도 모델의 세션 수는 한 번만 늘어납니다. 각 제공자의 세션 수에는 각각 포함됩니다.
-- API 환산액은 제공자별 단가로 계산한 금액을 더합니다. 일부 단가가 없으면 확인된 금액만 부분 합계로 표시합니다. 실제 청구액과 추정 비용은 각 항목의 모든 금액이 확인된 경우에만 합산합니다.
+- 같은 이름으로 묶이는 모델도 기록된 모델 ID와 경로별 단가를 먼저 적용한 뒤 API 환산액을 합칩니다. 일부 단가가 없으면 확인된 금액만 부분 합계로 표시합니다. 실제 청구액과 추정 비용은 각 항목의 모든 금액이 확인된 경우에만 합산합니다.
 - 관측된 캐시 적중률: `cache_read / (uncached_input + cache_read + cache_write)`
 - 설치 후 측정되는 처리속도: `sum(output_tokens) / sum(API request seconds)`. 측정 기록이 없는 모델은 "속도 측정 없음"으로 표시하며, 다른 경로에서 측정했거나 여러 경로가 섞여 제공자를 특정할 수 없는 속도는 참고값으로 구분합니다.
 - 실제 청구액, Hermes 기록의 추정 비용, 최신 공식 단가의 **API 환산 참고액**을 분리
-- 서비스가 반환한 계정 quota windows, reset time 및 credit 정보
+- 서비스가 반환한 계정 한도와 초기화 시각, 크레딧 정보. 초기화까지 남은 시간으로 한도 주기를 추정하지 않습니다.
 - 조회 불가·미지원·실패 계정 카드는 숨기고, 표시할 계정이 없으면 해당 영역도 숨김
 - 경유 제공자/결제 방식 미확인 또는 단가 누락 시, 식별된 모델 원제공자의 공식 API 단가로 참고 환산
 - 가격 출처 열·링크·버전 문구를 화면에서 제거하고, 검증용 출처·단가 metadata는 backend에 보존
@@ -65,6 +65,16 @@ hermes plugins doctor usage-plus
 
 웹 Dashboard는 새로고침하면 Usage/Analytics 상단과 Usage+ 탭에서 사용할 수 있습니다. Desktop 메뉴가 안 보이면 Plugins 화면의 **Rescan**을 누른 뒤 위의 두 스위치를 확인하세요. 플러그인 활성화는 앱/gateway 전체 재시작 없이 가능합니다.
 
+## 공식 가격표 초기화 및 수동 갱신
+
+Agent가 설치된 기기에서 플러그인 디렉터리로 이동해 실행합니다. macOS와 Linux에서는 환경에 따라 `python3`을 사용하세요.
+
+```sh
+python pricing_maintenance.py --home ~/.hermes --json
+```
+
+다른 프로필은 해당 홈 경로를 지정하세요. 이 명령은 공개 단가를 가져와 가격표와 적용 범위 보고서를 저장합니다. 가격을 확인하지 못한 모델과 실패한 출처는 보고서에서 확인할 수 있습니다. 화면의 **새로고침**은 사용량과 계정 정보를 즉시 다시 조회합니다. 가격표 갱신은 수동 명령이나 별도로 설치한 예약 작업이 담당합니다.
+
 ## 공식 가격 자동 갱신 (Linux / systemd)
 
 플러그인 디렉터리에서:
@@ -76,7 +86,7 @@ systemctl --user list-timers usage-plus-prices.timer
 journalctl --user -u usage-plus-prices.service -n 20
 ```
 
-`OnCalendar` 매일 1회 + `Persistent=true`(꺼져 있던 동안 놓친 실행 보정) + `RandomizedDelaySec=300`. 실행 사용자 권한만 쓰고 PC를 깨우지 않으며 LLM 호출은 없습니다. 서비스는 `pricing_maintenance.py --all-homes`로 **기본 home과 플러그인이 설치된 모든 profile**을 갱신·검증하고, 각 home에 `cache/usage-plus/coverage.json`(0600)을 남깁니다. 사용 모델 중 단가를 찾지 못한 모델이 하나라도 있으면 종료 코드 1로 실패하므로 `systemctl --user status`/journal에 즉시 드러납니다. 다른 문구가 필요하면 `--home`을 직접 넘기세요. 단위 파일은 `scripts/systemd/` 템플릿에서 렌더링되며, 이 플러그인 소유가 아닌 unit은 덮어쓰지 않습니다.
+`OnCalendar` 매일 1회 + `Persistent=true`(꺼져 있던 동안 놓친 실행 보정) + `RandomizedDelaySec=300`. 실행 사용자 권한만 쓰고 PC를 깨우지 않으며 LLM 호출은 없습니다. 서비스는 `pricing_maintenance.py --all-homes`로 **기본 home과 플러그인이 설치된 모든 profile**을 갱신·검증하고, 각 home에 `cache/usage-plus/coverage.json`(0600)을 남깁니다. 사용 모델 중 단가를 찾지 못한 모델이 하나라도 있으면 종료 코드 1로 실패하므로 `systemctl --user status`/journal에 즉시 드러납니다. 특정 프로필을 점검하려면 위의 수동 명령에 `--home`을 지정하세요. `--no-enable`은 유닛 파일만 설치하고 현재 타이머의 활성 상태는 변경하지 않습니다. 단위 파일은 `scripts/systemd/` 템플릿에서 렌더링되며, 이 플러그인 소유가 아닌 unit은 덮어쓰지 않습니다.
 
 ## 공식 가격 자동 갱신 (Windows)
 
@@ -96,13 +106,14 @@ Get-ScheduledTaskInfo -TaskName Hermes_UsagePlus_Prices
 - [OpenAI 공식 pricing](https://developers.openai.com/api/docs/pricing)
 - [Anthropic 공식 pricing](https://platform.claude.com/docs/en/about-claude/pricing)
 - [Z.ai 공식 pricing](https://docs.z.ai/guides/overview/pricing) — `glm-5.3-flash`
-- [StepFun 공식 pricing](https://platform.stepfun.ai/docs/en/guides/pricing/details) — Step 5 Preview, 3.7 Flash, 3.5 Flash/2603, 1o Turbo Vision
-- [Meta 공식 pricing](https://dev.meta.ai/docs/pricing-rate-limits) — Muse Spark 1.1/1.2/1.3 Standard, 1.2/1.3 Contributor, Muse Wonder 1.0
+- [StepFun 공식 pricing](https://platform.stepfun.ai/docs/en/guides/pricing/details) — Step 5, Step 5 Preview, 3.7 Flash, 3.5 Flash/2603, 1o Turbo Vision
+- [Meta 공식 pricing](https://dev.meta.ai/docs/pricing-rate-limits) — Muse Spark 1.1/1.2/1.3 Standard, 1.2/1.3 Contributor, Muse Wonder 1.0, Ember 1.0/1.1
 - [DeepSeek 공식 pricing](https://api-docs.deepseek.com/quick_start/pricing/) — Flash/Pro의 PEAK 참고 단가
 - [OpenCode Console 공식 pricing](https://opencode.ai/v2/docs/console/models/) — OpenCode 경로 우선; Go는 Console API 참고액이며 구독 청구액 아님
 - [Hive 공식 pricing](https://thehive.ai/pricing) — Hive 경로의 게시된 활성 단가; 취소선 정가와 구분. 리브랜딩으로 `deploy.com/pricing`(공식 301)으로 이동했으며, 매 갱신마다 원 도메인의 리다이렉트를 재확인합니다
 - [River 공식 pricing endpoint](https://console.river.ai/api/public/pricing) — River 경로의 게시 단가(공식 pricing 페이지가 그대로 렌더링하는 표); `deepseek-ai/…`, `zai-org/…` 등 계약 ID 그대로
-- [Google Gemini 공식 pricing](https://ai.google.dev/gemini-api/docs/pricing) — Gemini 4 Argon, 3.8/3.6 Flash, 3.5/3.1 Flash-Lite, 3.1 Pro Preview, 3 Flash Preview, 2.5 Pro/Flash/Flash-Lite의 Standard 텍스트 단가
+- [Google Gemini 공식 pricing](https://ai.google.dev/gemini-api/docs/pricing) — Gemini 4 Argon·Carbon, Helium, 3.8/3.6 Flash, 3.5/3.1 Flash-Lite, 3.1 Pro Preview, 3 Flash Preview, 2.5 Pro/Flash/Flash-Lite의 Standard 텍스트 단가
+- [Upstage Solar Mini 4](https://console.upstage.ai/docs/models/solar-mini-4)와 [4.5](https://console.upstage.ai/docs/models/solar-mini-4-5) — 고정 버전과 새 버전으로 연결되는 별칭을 구분
 
 정해진 parser로만 읽습니다. 문서 형식이 바뀌거나 실패하면 source별 마지막 정상 가격과 원래 확인 시각을 유지합니다. 가격이 없으면 **미확인**입니다. 정확한 지원 범위와 단가 조건은 [README-pricing.md](README-pricing.md)를 참고하세요.
 
@@ -121,9 +132,9 @@ Get-ScheduledTaskInfo -TaskName Hermes_UsagePlus_Prices
 
 ## 안전 구조
 
-API handler는 async이며 SQL·계정 HTTP 요청은 별도 일회성 Python 프로세스에서 실행합니다. 30초 제한 후 kill/reap, 조회 동시성 2개, 사용량 60초/계정 300초 cache, 실패 시 마지막 정상값을 유지합니다. UI에는 React error boundary가 있습니다.
+API handler는 async이며 SQL·계정 HTTP 요청은 별도 일회성 Python 프로세스에서 실행합니다. 같은 프로필에서 동시에 들어온 동일 조회는 한 작업으로 처리하며 동시에 실행하는 작업은 2개로 제한합니다. 30초를 넘긴 작업은 종료합니다. 정상 응답은 사용량 60초, 계정 300초간 재사용하며 다시 조회하다 실패하면 마지막 정상값과 경고를 표시합니다. UI에는 React error boundary가 있습니다.
 
-원본 `state.db`는 읽기 전용이며 메시지 본문을 검색하지 않습니다. 별도 `cache/usage-plus/metrics.db`에는 session/request 식별자, 모델/provider, 시간·token 숫자만 기록합니다. prompt/response/URL/key는 저장하지 않습니다. 쓰기 큐와 표본 수는 제한됩니다.
+원본 `state.db`는 읽기 전용이며 메시지 본문을 검색하지 않습니다. 별도 `cache/usage-plus/metrics.db`에는 session/request 식별자, 모델/provider, 시간·token 숫자만 기록합니다. prompt/response/URL/key는 저장하지 않습니다. 기록을 프로필별로 모아 쓰고 DB당 최근 표본을 최대 50,000개까지 보관합니다.
 
 공개 저장소에는 소스·문서·합성 테스트 데이터만 포함합니다. 사용자의 인증 파일, 대화 DB, 실제 사용량·잔액 응답, 가격 캐시, 로그, 백업은 포함하지 않습니다. 실행 시 사용자 데이터는 각 설치 환경에서 처리하며, 공식 가격 문서 조회와 기존 Hermes 계정 adapter의 서비스 조회 외에 개발자 서버로 전송하는 기능은 없습니다. `.gitignore`는 일반적인 인증 파일·키·로컬 데이터 경로를 제외하지만, 이미 추적된 파일이나 과거 커밋의 민감정보를 자동으로 제거하지는 않습니다.
 
@@ -135,13 +146,18 @@ GitHub 저장소를 대상으로 Hermes의 실제 `probePluginRepo`에서 **Agen
 
 ```powershell
 python -m unittest discover -s ./tests -p 'test_*.py' -v
-node --test ./tests/ui.test.cjs
+bun install --frozen-lockfile
+bun run test
+bun run lint
+bun run build
 hermes plugins doctor usage-plus
 ```
 
 가격 우선순위: **해당 provider의 공식 카탈로그 단가 → (없으면) 모델 소유자의 공식 API 단가**. 어느 쪽으로도 단가를 확인하지 못한 모델은 화면에서 `미확인`으로 남고, 일일 감사가 그 목록을 실패로 보고합니다. Gemini는 추론 단계별 경로명(`-low`, `-high`, `-xhigh` …)이 같은 모델·같은 단가이므로 제공자별 한 행으로 합쳐 표시하고 원래 이름은 `변형 통합:` 줄에 남깁니다. 같은 이유로 **하나의 제공자 안에서 대소문자만 다른 표기**(`deepseek-ai/DeepSeek-V4.1-Flash-1017` ↔ `deepseek-ai/deepseek-v4.1-flash-1017`)와 **여러 billing mode**(`chat_completions`, `subscription_included` …)도 한 행으로 합치며, 표시 이름은 접미사 없는 원래 모델명을 우선합니다.
 
-Python 테스트는 Hermes Python 환경이 필요합니다. UI 테스트는 기존 Hermes source의 React/ReactDOM/React Query/jsdom을 사용합니다. 소스 경로가 기본 sibling `../../hermes-agent`와 다르면 `$env:HERMES_CORE_DIR`를 지정하세요. 실제 서비스 fixture와 테스트용 합성 fixture를 구분합니다.
+Python 테스트는 Hermes 환경 또는 FastAPI와 HTTPX를 설치한 별도 Python 환경에서 실행할 수 있습니다. 계정 연동과 `hermes plugins doctor`는 Hermes를 설치한 환경에서 확인하세요. Windows 예약 작업 테스트는 Windows에서, systemd 설치 테스트는 POSIX에서 실행합니다.
+
+UI 테스트와 미리보기는 이 저장소의 의존성을 사용합니다. CI는 Node.js 24와 Bun을 사용합니다. 빌드 후 `bun run preview --host 127.0.0.1`로 여는 화면은 합성 데이터로 동작합니다. 필요하면 `HERMES_CORE_DIR`로 UI 테스트에 사용할 Hermes 소스 경로를 지정할 수 있습니다.
 
 ## 비활성화 / 롤백
 

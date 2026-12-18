@@ -1,5 +1,5 @@
 name: usage-plus
-version: 0.2.0
+version: 0.2.1
 description: "Model usage, observed throughput, cache hits, API-equivalent value and provider quotas."
 provides_tools: []
 provides_hooks:
