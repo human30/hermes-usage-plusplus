@@ -248,5 +248,205 @@ class PricingTests(unittest.TestCase):
         self.assertIsNone(usage_core.api_value(row, entry))
         self.assertIsNone(usage_core.api_value(row, None))
 
+
+USAGE_SCHEMA = """
+    CREATE TABLE sessions(id TEXT PRIMARY KEY, started_at REAL, billing_provider TEXT, billing_base_url TEXT);
+    CREATE TABLE session_model_usage(session_id TEXT, model TEXT, billing_provider TEXT,
+        billing_mode TEXT, task TEXT, api_call_count INTEGER, input_tokens INTEGER,
+        output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+        reasoning_tokens INTEGER, estimated_cost_usd REAL, actual_cost_usd REAL, cost_status TEXT,
+        billing_base_url TEXT);
+"""
+
+
+def write_routes(home, sessions, usage):
+    """sessions: (id, provider, url); usage: (session, model, provider, calls, url[, actual_cost, status])."""
+    from contextlib import closing
+    home.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(home / 'state.db')) as con, con:
+        con.executescript(USAGE_SCHEMA)
+        con.executemany('INSERT INTO sessions VALUES (?,1000000,?,?)', sessions)
+        con.executemany('INSERT INTO session_model_usage VALUES (?,?,?,\'\',\'\',?,10,5,0,0,0,NULL,?,?,?)',
+                        [(sid, model, prov, calls, (rest[0] if rest else None),
+                          (rest[1] if len(rest) > 1 else 'unknown'), url)
+                         for sid, model, prov, calls, url, *rest in usage])
+
+
+POOL = 'http://127.0.0.1:18080/v1'
+
+
+class ProviderInferenceTests(unittest.TestCase):
+    def test_model_name_alone_never_assigns_the_antigravity_pool(self):
+        from usage_core import canonical_provider as provider
+        self.assertEqual(provider('', 'anthropic', 'https://api.anthropic.com', 'claude-sonnet-4-5'), 'anthropic')
+        self.assertEqual(provider('', 'gemini', '', 'gemini-2.5-flash'), 'gemini')
+        self.assertEqual(provider('custom', 'custom', 'http://localhost:4000/v1', 'gemini-2.5-pro'), 'custom')
+        self.assertEqual(provider('custom', '', '', 'claude-opus-4-6'), 'custom')
+
+    def test_explicit_custom_row_is_never_overwritten_by_an_antigravity_session(self):
+        from usage_core import canonical_provider as provider
+        for session in ('antigravity-oauth', 'antigravity-pool', 'google-antigravity', 'agy-gw'):
+            # Legacy row without a route of its own: neither the session's pool provider
+            # nor the pool port of the session's URL decides it.
+            self.assertEqual(provider('custom', session, '', 'gemini-3.8-flash'), 'custom', session)
+            self.assertEqual(provider('custom', session, POOL, 'gemini-3.8-flash'), 'custom', session)
+            # The row used another route than its session.
+            self.assertEqual(provider('custom', session, POOL, 'gemini-3.8-flash', 'http://localhost:4000/v1'),
+                             'custom', session)
+            self.assertEqual(provider('custom', session, POOL, 'claude-opus-4-6', 'https://api.deploy.com/v1'),
+                             'thehive', session)
+            # Same route as the session (normalised): it is the pool's traffic.
+            self.assertEqual(provider('custom', session, POOL, 'gemini-3.8-flash', POOL.upper() + '/'),
+                             'antigravity-oauth', session)
+        self.assertEqual(provider('custom', 'agy-gw', POOL, 'qwen3', POOL), 'agy-gw')
+        # Other session providers follow the same route rule for explicit custom rows.
+        self.assertEqual(provider('custom', 'anthropic', '', 'claude-opus-4-6'), 'custom')
+        self.assertEqual(provider('custom', 'aistudio2api', 'route-a', 'gemini-2.5-flash', 'route-b'), 'custom')
+        self.assertEqual(provider('custom', 'aistudio2api', 'route-a', 'gemini-2.5-flash', 'route-a'), 'aistudio2api')
+        self.assertEqual(provider('custom', 'river', 'https://river.ai/v1', 'm', 'https://other.example/v1'), 'custom')
+        self.assertEqual(provider('custom', 'river', '', 'm'), 'river')  # legacy gateway row
+
+    def test_pool_and_gateways_still_resolve_from_recorded_evidence(self):
+        from usage_core import canonical_provider as provider
+        for row in [('agy-gw', '', '', 'qwen3'), ('', 'agy-gw', '', 'gemini-3.8-flash'),
+                    ('', '', POOL, 'gemini-3.8-flash'), ('custom', '', '', 'gemini-3.8-flash', POOL),
+                    ('custom', 'custom', POOL, 'gemini-3.8-flash', POOL), ('custom', '', '', 'anything', 'agy://pool')]:
+            self.assertEqual(provider(*row), 'antigravity-oauth', row)
+        self.assertEqual(provider('', 'agy-gw', '', 'qwen3'), 'agy-gw')
+        self.assertEqual(provider('custom', '', '', 'qwen3', POOL), 'custom')
+        self.assertEqual(provider('custom', '', 'https://api.deploy.com/v1', 'm'), 'thehive')
+        self.assertEqual(provider('custom', '', '', 'm', 'https://chatgpt.com/backend-api'), 'openai-codex')
+        self.assertEqual(provider('nous', 'openrouter', '', 'm'), 'nous')
+        self.assertEqual(provider('', '', '', ''), 'custom')
+
+    def test_gateway_hosts_match_whole_domains_not_substrings(self):
+        from usage_core import canonical_provider as provider
+        for url in ['https://notdeploy.com/v1', 'https://deliver.ai/v1', 'http://10.0.0.5/v1?port=18080',
+                    'https://chatgpt.com.example.net/v1']:
+            self.assertEqual(provider('custom', '', '', 'm', url), 'custom', url)
+
+    def test_summary_keeps_custom_rows_on_their_own_route(self):
+        from usage_core import build_summary
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            write_routes(home, [('pool', 'agy-gw', POOL)], [
+                ('pool', 'gemini-3.8-flash', 'custom', 2, POOL),
+                ('pool', 'gemini-3.8-flash', 'custom', 3, 'http://localhost:4000/v1'),
+                ('pool', 'gemini-3.8-flash', 'custom', 5, None),
+            ])
+            rows = {r['provider']: r['api_calls'] for r in
+                    build_summary(home, 7, now=1000010, price_lookup=lambda p, m: None)['models']}
+            self.assertEqual(rows, {'antigravity-oauth': 2, 'custom': 8})
+
+
+class ProfileAggregationTests(unittest.TestCase):
+    def test_empty_and_corrupt_profiles_are_isolated(self):
+        from usage_core import build_summary
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            write_routes(base, [('s', 'nous', '')], [('s', 'vendor/m', 'nous', 1, '')])
+            write_routes(base / 'profiles' / 'a', [('s', 'nous', '')], [('s', 'vendor/m', 'nous', 2, '')])
+            (base / 'profiles' / 'zero').mkdir(parents=True)
+            (base / 'profiles' / 'zero' / 'state.db').write_bytes(b'')  # fresh profile
+            (base / 'profiles' / 'tables').mkdir()
+            sqlite3.connect(base / 'profiles' / 'tables' / 'state.db').close()
+            (base / 'profiles' / 'corrupt').mkdir()
+            (base / 'profiles' / 'corrupt' / 'state.db').write_bytes(b'not a database' * 512)
+            result = build_summary(base / 'profiles' / 'a', 7, now=1000010, price_lookup=lambda p, m: None)
+            self.assertEqual(result['status'], 'ok')
+            row, = result['models']
+            self.assertEqual((row['provider'], row['api_calls'], row['sessions']), ('nous', 3, 2))
+            unread = [w for w in result['warnings'] if '읽지 못해' in w]
+            self.assertEqual(len(unread), 1, 'only the corrupt profile is reported')
+            self.assertIn('1개', unread[0])
+            self.assertNotIn(tmp, ' '.join(result['warnings']), 'no local paths in warnings')
+
+    def test_more_profiles_than_sqlite_can_attach_are_all_counted(self):
+        from usage_core import build_summary
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            write_routes(base, [('s', 'nous', '')], [('s', 'vendor/m', 'nous', 1, '', 0.5, 'actual')])
+            for index in range(14):
+                write_routes(base / 'profiles' / f'p{index:02d}', [('s', 'nous', '')],
+                             [('s', 'vendor/m', 'nous', 1, '', 0.25, 'actual')])
+            result = build_summary(base, 7, now=1000010, price_lookup=lambda p, m: None)
+            row, = result['models']
+            self.assertEqual(row['api_calls'], 15)
+            self.assertEqual(row['sessions'], 15)
+            self.assertAlmostEqual(row['actual_cost_usd'], 0.5 + 14 * 0.25)
+            self.assertFalse([w for w in result['warnings'] if '읽지 못해' in w])
+
+    def test_cost_is_unknown_when_any_profile_lacks_it(self):
+        from usage_core import build_summary
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            write_routes(base, [('s', 'nous', '')], [('s', 'vendor/m', 'nous', 1, '', 0.5, 'actual')])
+            write_routes(base / 'profiles' / 'a', [('s', 'nous', '')], [('s', 'vendor/m', 'nous', 1, '')])
+            row, = build_summary(base, 7, now=1000010, price_lookup=lambda p, m: None)['models']
+            self.assertIsNone(row['actual_cost_usd'])
+
+    def test_totals_cover_every_group_beyond_the_display_limit(self):
+        from types import SimpleNamespace
+        from decimal import Decimal
+        import usage_core
+        from usage_core import build_summary
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            count = usage_core.MAX_MODEL_ROWS + 5
+            write_routes(home, [('s', 'nous', '')],
+                         [('s', f'vendor/m{i:04d}', 'nous', 1, '') for i in range(count)])
+            entry = SimpleNamespace(input_cost_per_million=Decimal(1), output_cost_per_million=Decimal(1),
+                                    cache_read_cost_per_million=None, cache_write_cost_per_million=None,
+                                    request_cost=None, source='fixture')
+            result = build_summary(home, 7, now=1000010, price_lookup=lambda p, m: entry)
+            self.assertEqual(len(result['models']), usage_core.MAX_MODEL_ROWS)
+            totals = result['totals']
+            self.assertEqual(totals['models'], count)
+            self.assertEqual(totals['displayed_models'], usage_core.MAX_MODEL_ROWS)
+            self.assertEqual(totals['api_calls'], count)
+            self.assertEqual(totals['input_tokens'], 10 * count)
+            self.assertEqual(totals['priced_models'], count)
+            self.assertAlmostEqual(totals['api_value_usd'], count * 15 / 1_000_000)
+            self.assertTrue(any('합계는 전체 그룹 기준' in w for w in result['warnings']))
+
+
+class ReferencePriceTests(unittest.TestCase):
+    def setUp(self):
+        import usage_core
+        usage_core.reference_price.cache_clear()
+        self.addCleanup(usage_core.reference_price.cache_clear)
+
+    def test_missing_or_changed_runtime_skips_the_reference_tier_only(self):
+        import types
+        from unittest.mock import patch
+        import usage_core
+        with patch.dict(sys.modules, {'agent': None, 'agent.usage_pricing': None}):
+            self.assertIsNone(usage_core.reference_price('anthropic', 'claude-opus-4-6'))
+        usage_core.reference_price.cache_clear()
+        renamed = types.ModuleType('agent.usage_pricing')  # private helper renamed upstream
+        with patch.dict(sys.modules, {'agent': types.ModuleType('agent'), 'agent.usage_pricing': renamed}):
+            self.assertIsNone(usage_core.reference_price('anthropic', 'claude-opus-4-6'))
+        usage_core.reference_price.cache_clear()
+        failing = types.ModuleType('agent.usage_pricing')
+        failing.BillingRoute = lambda owner, model: (owner, model)
+        def boom(route):
+            raise RuntimeError('lookup failed')
+        failing._lookup_official_docs_pricing = boom
+        with patch.dict(sys.modules, {'agent': types.ModuleType('agent'), 'agent.usage_pricing': failing}):
+            self.assertIsNone(usage_core.reference_price('anthropic', 'claude-opus-4-6'))
+
+    def test_summary_survives_without_the_hermes_runtime(self):
+        from unittest.mock import patch
+        from test_price_snapshot import write_usage
+        from usage_core import build_summary
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(sys.modules, {'agent': None, 'agent.usage_pricing': None}):
+            home = Path(tmp)
+            write_usage(home)
+            result = build_summary(home, 7, now=1000010, price_lookup=lambda p, m: None)
+            self.assertEqual(result['status'], 'ok')
+            self.assertEqual(len(result['models']), 4)
+            self.assertTrue(all(m['api_value_usd'] is None for m in result['models']))
+
 if __name__ == '__main__':
     unittest.main()

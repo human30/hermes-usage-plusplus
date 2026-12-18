@@ -71,17 +71,30 @@ def read_timing(home: Path, cutoff):
                 con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
                 con.create_function('canonical_model', 1, canonical_model, deterministic=True)
                 cols = {r[1] for r in con.execute('PRAGMA history.table_info(sessions)').fetchall()}
+                usage_cols = {r[1] for r in con.execute('PRAGMA history.table_info(session_model_usage)').fetchall()}
                 s_p = "s.billing_provider" if "billing_provider" in cols else "''"
                 s_url = "s.billing_base_url" if "billing_base_url" in cols else "''"
-                con.create_function('canonical_provider', 4, canonical_provider, deterministic=True)
-                rows = con.execute(f'''SELECT canonical_provider(t.provider, {s_p}, {s_url}, t.model) AS provider,
+                # Timing stores no URL. Its route is the one recorded on the matching usage
+                # row (same session, model and provider), so both resolve to one provider;
+                # an ambiguous or missing route stays unknown.
+                if {'session_id', 'model', 'billing_provider', 'billing_base_url'} <= usage_cols:
+                    r_url = "COALESCE(r.route, '')"
+                    route_join = '''LEFT JOIN (SELECT session_id, model, billing_provider,
+                                          CASE WHEN COUNT(DISTINCT billing_base_url)=1 THEN MAX(billing_base_url) ELSE '' END AS route
+                                      FROM history.session_model_usage GROUP BY session_id, model, billing_provider) r
+                                    ON r.session_id=t.session_id AND r.model=t.model AND r.billing_provider=t.provider'''
+                else:
+                    r_url, route_join = "''", ''
+                con.create_function('canonical_provider', 5, canonical_provider, deterministic=True)
+                provider_col = f"canonical_provider(t.provider, {s_p}, {s_url}, t.model, {r_url})"
+                rows = con.execute(f'''SELECT {provider_col} AS provider,
                                              lower(canonical_model(t.model)) AS model,
                                              COUNT(*) AS timing_samples,
                                              SUM(t.output_tokens) AS sum_out,
                                              SUM(t.duration) AS sum_dur
-                                      FROM timing t JOIN history.sessions s ON s.id=t.session_id
+                                      FROM timing t JOIN history.sessions s ON s.id=t.session_id {route_join}
                                       WHERE s.started_at >= ?
-                                      GROUP BY canonical_provider(t.provider, {s_p}, {s_url}, t.model), lower(canonical_model(t.model))''', (cutoff,)).fetchall()
+                                      GROUP BY {provider_col}, lower(canonical_model(t.model))''', (cutoff,)).fetchall()
                 for r in rows:
                     key = (r['provider'], r['model'])
                     if key not in results:

@@ -9,6 +9,9 @@ from contextlib import closing
 from typing import Any
 from pathlib import Path
 
+QUERY_SECONDS = 3          # one profile database
+SUMMARY_QUERY_SECONDS = 10  # all profiles of one summary
+MAX_MODEL_ROWS = 1000      # rows returned for display; totals cover every group
 COUNTERS = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens', 'reasoning_tokens')
 # Gemini exposes one priced model behind reasoning-effort route names
 # (gemini-3.8-flash, -low, -high). Snapshot checkpoints (-1017, -0125, -20241022)
@@ -49,42 +52,84 @@ def canonical_model(model):
     return name
 
 
+ANTIGRAVITY_PROVIDERS = frozenset({'antigravity-oauth', 'antigravity-pool', 'google-antigravity', 'agy-gw'})
+ANTIGRAVITY_MODEL_HINTS = ('gemini-', 'claude-', 'argon', 'gpt-oss')
+ANTIGRAVITY_GATEWAY_PORT = 18080
+# Gateways identified by their API host (exact host or a subdomain of it).
+SESSION_GATEWAYS = frozenset({'river', 'thehive', 'openai-codex', 'openrouter', 'nous'})
+GATEWAY_HOSTS = (('deploy.com', 'thehive'), ('thehive.ai', 'thehive'),
+                 ('river.ai', 'river'), ('chatgpt.com', 'openai-codex'))
+
+
+def _host_matches(host: str, domain: str) -> bool:
+    return host == domain or host.endswith('.' + domain)
+
+
+def _route_key(url: str) -> str:
+    return (url or '').strip().lower().rstrip('/')
+
+
+def _route_provider(url: str, pool_model: bool, *, allow_pool: bool = True):
+    """Provider identified by a route's host or pool endpoint, or None."""
+    from urllib.parse import urlsplit
+    if not url:
+        return None
+    try:
+        parts = urlsplit(url if '://' in url else '//' + url)
+        host, port, scheme = (parts.hostname or ''), parts.port, parts.scheme
+    except ValueError:
+        return None
+    for domain, provider in GATEWAY_HOSTS:
+        if _host_matches(host, domain):
+            return provider
+    if allow_pool and (scheme == 'agy' or (port == ANTIGRAVITY_GATEWAY_PORT and pool_model)):
+        return 'antigravity-oauth'
+    return None
+
+
+def _session_provider(s: str, url: str, pool_model: bool) -> str:
+    if s in ANTIGRAVITY_PROVIDERS:
+        return 'antigravity-oauth' if pool_model else s
+    if s and s != 'custom':
+        return s
+    return _route_provider(url, pool_model) or s or 'custom'
+
+
 @functools.lru_cache(maxsize=1024)
-def canonical_provider(u_prov: str = '', s_prov: str = '', base_url: str = '', model: str = '') -> str:
-    """Resolve the definitive billing provider so sessions and usage records never fragment."""
+def canonical_provider(u_prov: str = '', s_prov: str = '', base_url: str = '', model: str = '',
+                       row_url: str = '') -> str:
+    """Resolve the definitive billing provider so sessions and usage records never fragment.
+
+    ``base_url`` is the session's route, ``row_url`` the usage row's own route.
+    Only recorded evidence is used; a model name alone never assigns a provider.
+
+    * A specific recorded provider on the row wins.
+    * An unrecorded (empty) row inherits its session's provider.
+    * An explicit 'custom' row takes the session's provider only when its own
+      route is the session's route. A different route is classified by that
+      route alone, and a legacy row without a route of its own never inherits
+      the session's antigravity pool (or the pool port of the session's URL).
+    """
     u = (u_prov or '').strip()
     s = (s_prov or '').strip()
-    url = (base_url or '').strip().lower()
+    s_url = _route_key(base_url)
+    r_url = _route_key(row_url)
     m = (model or '').strip().lower()
+    pool_model = any(k in m for k in ANTIGRAVITY_MODEL_HINTS)
 
-    # Explicit antigravity / google pool aliases
-    if u in ('antigravity-oauth', 'antigravity-pool', 'google-antigravity', 'agy-gw'):
+    if u in ANTIGRAVITY_PROVIDERS:
         return 'antigravity-oauth'
-    if s in ('antigravity-oauth', 'antigravity-pool', 'google-antigravity', 'agy-gw'):
-        if any(k in m for k in ('gemini-', 'claude-', 'argon', 'gpt-oss')):
-            return 'antigravity-oauth'
-
-    # Direct recorded provider takes precedence if it is a specific known provider
-    if u in ('river', 'thehive', 'openai-codex', 'openrouter', 'nous'):
+    if u and u != 'custom':
         return u
-    # If u is generic ('custom' or empty), look at session context or routing
-    if not u or u == 'custom':
-        if s in ('river', 'thehive', 'openai-codex', 'openrouter', 'nous'):
-            return s
-        if 'deploy.com' in url or 'thehive.ai' in url:
-            return 'thehive'
-        if 'river.ai' in url:
-            return 'river'
-        if 'chatgpt.com' in url:
-            return 'openai-codex'
-        if '18080' in url or 'agy://' in url:
-            if any(k in m for k in ('gemini-', 'claude-', 'argon', 'gpt-oss')):
-                return 'antigravity-oauth'
-            return s or 'antigravity-oauth'
-        # Model-specific inference for Gemini/Claude pool models
-        if any(k in m for k in ('gemini-', 'claude-', 'argon')):
-            return 'antigravity-oauth'
-    return u or s or 'custom'
+    if not u:
+        return _session_provider(s, r_url or s_url, pool_model)
+    if r_url:
+        if s_url and r_url == s_url:
+            return _session_provider(s, s_url, pool_model)
+        return _route_provider(r_url, pool_model) or 'custom'
+    if s in SESSION_GATEWAYS:
+        return s
+    return _route_provider(s_url, pool_model, allow_pool=False) or 'custom'
 
 
 @functools.lru_cache(maxsize=1024)
@@ -105,11 +150,11 @@ def verified_argon_search_sql(usage_cols, session_cols):
             "AND u.billing_base_url=s.billing_base_url")
 
 
-def open_readonly(path: Path):
+def open_readonly(path: Path, *, deadline=None):
     con = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=0.25)
     con.row_factory = sqlite3.Row
     con.execute('PRAGMA query_only=ON')
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + QUERY_SECONDS if deadline is None else deadline
     con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
     return con
 
@@ -119,9 +164,14 @@ def reference_price(provider: str, model: str):
     """Use Hermes's bundled official rate snapshots only; never fetch on summary reads.
 
     Values are a base-tier reference, NOT the user's route's billing tariff.
-    Unknown aliases are intentionally not guessed.
+    Unknown aliases are intentionally not guessed. The lookup is a private
+    Hermes helper: when it is missing or renamed this tier is skipped (None)
+    instead of failing the whole summary.
     """
-    from agent.usage_pricing import BillingRoute, _lookup_official_docs_pricing
+    try:
+        from agent.usage_pricing import BillingRoute, _lookup_official_docs_pricing
+    except Exception:  # noqa: BLE001 - no runtime reference tier
+        return None
     known = {'openai', 'anthropic', 'google', 'deepseek', 'xai', 'xiaomi'}
     owner = {'openai-codex': 'openai', 'xai-oauth': 'xai'}.get(provider, provider)
     if '/' in model:
@@ -134,7 +184,10 @@ def reference_price(provider: str, model: str):
         owner = 'anthropic'
     elif model.startswith('gemini-'):
         owner = 'google'
-    return _lookup_official_docs_pricing(BillingRoute(owner, model))
+    try:
+        return _lookup_official_docs_pricing(BillingRoute(owner, model))
+    except Exception:  # noqa: BLE001 - a reference failure is not a priced model
+        return None
 
 
 def api_value(row, entry):
@@ -176,105 +229,110 @@ def collect_state_homes(home: Path) -> list[Path]:
     return homes
 
 
+def _home_groups(db_path: Path, cutoff: float, deadline: float) -> list[dict[str, Any]]:
+    """Per provider+model groups of one profile database, unbounded.
+
+    Each profile is read on its own connection: no ATTACH (and so no attach
+    limit), and one bad profile cannot fail the others. A database without the
+    usage tables (a fresh, empty profile) simply has no groups.
+    """
+    with closing(open_readonly(db_path, deadline=deadline)) as con:
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {'sessions', 'session_model_usage'} <= tables:
+            return []
+        con.create_function('canonical_model', 1, canonical_model, deterministic=True)
+        con.create_function('group_key', 1, group_key, deterministic=True)
+        con.create_function('canonical_provider', 5, canonical_provider, deterministic=True)
+        session_cols = {r[1] for r in con.execute('PRAGMA table_info(sessions)')}
+        usage_cols = {r[1] for r in con.execute('PRAGMA table_info(session_model_usage)')}
+        s_p = "s.billing_provider" if "billing_provider" in session_cols else ("s.model_provider" if "model_provider" in session_cols else "''")
+        s_url = "s.billing_base_url" if "billing_base_url" in session_cols else "''"
+        u_url = "u.billing_base_url" if "billing_base_url" in usage_cols else "''"
+        verified = verified_argon_search_sql(usage_cols, session_cols)
+        provider_col = (f"CASE WHEN {verified} THEN 'aistudio2api' "
+                        f"ELSE canonical_provider(u.billing_provider, {s_p}, {s_url}, u.model, {u_url}) END")
+        sums = ','.join(f'SUM(u.{key}) AS {key}' for key in COUNTERS)
+        sql = f'''SELECT group_key(u.model) AS group_key, {provider_col} AS provider,
+                MAX(CASE WHEN canonical_model(u.model)=u.model THEN u.model END) AS exact_model,
+                MAX(u.model) AS max_model,
+                GROUP_CONCAT(DISTINCT NULLIF(TRIM(u.billing_mode), '')) AS billing_mode,
+                GROUP_CONCAT(u.model, char(31)) AS model_variants,
+                {sums}, SUM(u.api_call_count) AS api_calls,
+                SUM(CASE WHEN u.task='' THEN u.api_call_count ELSE 0 END) AS main_calls,
+                SUM(CASE WHEN u.task!='' THEN u.api_call_count ELSE 0 END) AS aux_calls,
+                COUNT(DISTINCT u.session_id) AS sessions,
+                MIN(CASE WHEN u.cost_status='actual' AND u.actual_cost_usd IS NOT NULL THEN 1 ELSE 0 END) AS actual_ok,
+                SUM(u.actual_cost_usd) AS actual_sum,
+                MIN(CASE WHEN u.cost_status IN ('actual','estimated','included') AND u.estimated_cost_usd IS NOT NULL THEN 1 ELSE 0 END) AS estimated_ok,
+                SUM(u.estimated_cost_usd) AS estimated_sum,
+                SUM(u.input_tokens+u.cache_read_tokens+u.cache_write_tokens+u.output_tokens) AS volume
+            FROM session_model_usage u JOIN sessions s ON s.id=u.session_id
+            WHERE s.started_at >= ?
+            GROUP BY group_key(u.model), {provider_col}'''
+        return [dict(row) for row in con.execute(sql, (cutoff,))]
+
+
+def _merge_groups(groups) -> list[dict[str, Any]]:
+    """Combine per-profile groups into one row per provider+model, largest first."""
+    merged: dict[tuple, dict[str, Any]] = {}
+    for g in groups:
+        key = (g['group_key'], g['provider'])
+        row = merged.get(key)
+        if row is None:
+            row = merged[key] = dict(provider=g['provider'], exact=None, max_model=None, modes=set(),
+                                     variants=[], api_calls=0, main_calls=0, aux_calls=0, sessions=0,
+                                     actual_ok=True, actual_sum=0.0, estimated_ok=True, estimated_sum=0.0,
+                                     volume=0, **{k: 0 for k in COUNTERS})
+        if g['exact_model'] is not None and (row['exact'] is None or g['exact_model'] > row['exact']):
+            row['exact'] = g['exact_model']
+        if g['max_model'] is not None and (row['max_model'] is None or g['max_model'] > row['max_model']):
+            row['max_model'] = g['max_model']
+        row['modes'].update(m for m in (g['billing_mode'] or '').split(',') if m.strip())
+        row['variants'].append(g['model_variants'] or '')
+        for k in (*COUNTERS, 'api_calls', 'main_calls', 'aux_calls', 'sessions', 'volume'):
+            row[k] += int(g[k] or 0)
+        row['actual_ok'] = row['actual_ok'] and g['actual_ok'] == 1
+        row['estimated_ok'] = row['estimated_ok'] and g['estimated_ok'] == 1
+        row['actual_sum'] += g['actual_sum'] or 0.0
+        row['estimated_sum'] += g['estimated_sum'] or 0.0
+    rows = []
+    for row in merged.values():
+        rows.append(dict(
+            model=row['exact'] if row['exact'] is not None else canonical_model(row['max_model']),
+            provider=row['provider'],
+            billing_mode=','.join(sorted(row['modes'])),
+            model_variants='\x1f'.join(v for v in row['variants'] if v),
+            **{k: row[k] for k in (*COUNTERS, 'api_calls', 'main_calls', 'aux_calls', 'sessions')},
+            actual_cost_usd=row['actual_sum'] if row['actual_ok'] else None,
+            estimated_cost_usd=row['estimated_sum'] if row['estimated_ok'] else None,
+            _volume=row['volume']))
+    rows.sort(key=lambda r: (-r['_volume'], r['provider'] or '', r['model'] or ''))
+    for row in rows:
+        del row['_volume']
+    return rows
+
+
 def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, native_price_lookup=None) -> dict[str, Any]:
     now = time.time() if now is None else now
     days = max(1, min(365, int(days)))
     cutoff = now - days * 86400
-    sums = ','.join(f'SUM(u.{key}) AS {key}' for key in COUNTERS)
     homes = collect_state_homes(home)
-    models = []
-    if len(homes) == 1:
-        db_path = homes[0] / 'state.db'
+    budget = time.monotonic() + SUMMARY_QUERY_SECONDS
+    groups, unreadable = [], 0
+    for h in homes:
+        start = time.monotonic()
+        if start >= budget:
+            unreadable += 1
+            continue
         try:
-            with closing(open_readonly(db_path)) as con:
-                con.create_function('canonical_model', 1, canonical_model, deterministic=True)
-                con.create_function('group_key', 1, group_key, deterministic=True)
-                con.create_function('canonical_provider', 4, canonical_provider, deterministic=True)
-                session_cols = {r[1] for r in con.execute('PRAGMA table_info(sessions)').fetchall()}
-                usage_cols = {r[1] for r in con.execute('PRAGMA table_info(session_model_usage)')}
-                s_p = "s.billing_provider" if "billing_provider" in session_cols else ("s.model_provider" if "model_provider" in session_cols else "''")
-                s_url = "s.billing_base_url" if "billing_base_url" in session_cols else "''"
-                verified = verified_argon_search_sql(usage_cols, session_cols)
-                provider_col = (f"CASE WHEN {verified} THEN 'aistudio2api' "
-                                f"ELSE canonical_provider(u.billing_provider, {s_p}, {s_url}, u.model) END")
-                sql = f'''SELECT COALESCE(MAX(CASE WHEN canonical_model(u.model)=u.model THEN u.model END),
-                        canonical_model(MAX(u.model))) AS model,
-                    {provider_col} AS provider,
-                    CASE WHEN COUNT(DISTINCT NULLIF(TRIM(u.billing_mode), ''))=0 THEN ''
-                         ELSE GROUP_CONCAT(DISTINCT NULLIF(TRIM(u.billing_mode), '')) END AS billing_mode,
-                    GROUP_CONCAT(u.model, char(31)) AS model_variants,
-                    {sums}, SUM(u.api_call_count) AS api_calls,
-                    SUM(CASE WHEN u.task='' THEN u.api_call_count ELSE 0 END) AS main_calls,
-                    SUM(CASE WHEN u.task!='' THEN u.api_call_count ELSE 0 END) AS aux_calls,
-                    COUNT(DISTINCT u.session_id) AS sessions,
-                    CASE WHEN MIN(CASE WHEN u.cost_status='actual' AND u.actual_cost_usd IS NOT NULL THEN 1 ELSE 0 END)=1
-                         THEN SUM(u.actual_cost_usd) END AS actual_cost_usd,
-                    CASE WHEN MIN(CASE WHEN u.cost_status IN ('actual','estimated','included') AND u.estimated_cost_usd IS NOT NULL THEN 1 ELSE 0 END)=1
-                         THEN SUM(u.estimated_cost_usd) END AS estimated_cost_usd
-                    FROM session_model_usage u JOIN sessions s ON s.id=u.session_id
-                    WHERE s.started_at >= ?
-                    GROUP BY group_key(u.model), {provider_col}
-                    ORDER BY SUM(u.input_tokens+u.cache_read_tokens+u.cache_write_tokens+u.output_tokens) DESC
-                    LIMIT 1000'''
-                models = [dict(row) for row in con.execute(sql, (cutoff,))]
-        except sqlite3.OperationalError:
-            models = []
-    elif len(homes) > 1:
-        try:
-            with closing(sqlite3.connect('file::memory:?mode=memory&cache=shared', uri=True)) as con:
-                con.create_function('canonical_model', 1, canonical_model, deterministic=True)
-                con.create_function('group_key', 1, group_key, deterministic=True)
-                con.create_function('canonical_provider', 4, canonical_provider, deterministic=True)
-                con.row_factory = sqlite3.Row
-                con.execute('PRAGMA query_only=ON')
-                attached_count = 0
-                subqueries = []
-                for h in homes:
-                    db_path = h / 'state.db'
-                    alias = f'prof_{attached_count}'
-                    try:
-                        con.execute(f'ATTACH DATABASE ? AS {alias}', (db_path.resolve().as_uri() + '?mode=ro',))
-                        cols = {r[1] for r in con.execute(f'PRAGMA {alias}.table_info(sessions)').fetchall()}
-                        usage_cols = {r[1] for r in con.execute(f'PRAGMA {alias}.table_info(session_model_usage)')}
-                        s_p = f"{alias}.s.billing_provider" if "billing_provider" in cols else (f"{alias}.s.model_provider" if "model_provider" in cols else "''")
-                        s_url = f"{alias}.s.billing_base_url" if "billing_base_url" in cols else "''"
-                        verified = verified_argon_search_sql(usage_cols, cols)
-                        p_col = (f"CASE WHEN {verified} THEN 'aistudio2api' "
-                                 f"ELSE canonical_provider(u.billing_provider, {s_p}, {s_url}, u.model) END")
-                        subqueries.append(f'''SELECT u.model, {p_col} AS provider, u.billing_mode,
-                                                     ('{alias}:' || u.session_id) AS session_id,
-                                                     u.api_call_count, u.task, u.cost_status,
-                                                     u.actual_cost_usd, u.estimated_cost_usd,
-                                                     {','.join(f'u.{k}' for k in COUNTERS)}
-                                              FROM {alias}.session_model_usage u JOIN {alias}.sessions s ON s.id=u.session_id
-                                              WHERE s.started_at >= {cutoff}''')
-                        attached_count += 1
-                    except (sqlite3.OperationalError, sqlite3.DatabaseError):
-                        continue
-                if subqueries:
-                    sql = f'''SELECT COALESCE(MAX(CASE WHEN canonical_model(u.model)=u.model THEN u.model END),
-                                    canonical_model(MAX(u.model))) AS model,
-                                u.provider,
-                                CASE WHEN COUNT(DISTINCT NULLIF(TRIM(u.billing_mode), ''))=0 THEN ''
-                                     ELSE GROUP_CONCAT(DISTINCT NULLIF(TRIM(u.billing_mode), '')) END AS billing_mode,
-                                GROUP_CONCAT(u.model, char(31)) AS model_variants,
-                                {sums}, SUM(u.api_call_count) AS api_calls,
-                                SUM(CASE WHEN u.task='' THEN u.api_call_count ELSE 0 END) AS main_calls,
-                                SUM(CASE WHEN u.task!='' THEN u.api_call_count ELSE 0 END) AS aux_calls,
-                                COUNT(DISTINCT u.session_id) AS sessions,
-                                CASE WHEN MIN(CASE WHEN u.cost_status='actual' AND u.actual_cost_usd IS NOT NULL THEN 1 ELSE 0 END)=1
-                                     THEN SUM(u.actual_cost_usd) END AS actual_cost_usd,
-                                CASE WHEN MIN(CASE WHEN u.cost_status IN ('actual','estimated','included') AND u.estimated_cost_usd IS NOT NULL THEN 1 ELSE 0 END)=1
-                                     THEN SUM(u.estimated_cost_usd) END AS estimated_cost_usd
-                                FROM ({" UNION ALL ".join(subqueries)}) u
-                                GROUP BY group_key(u.model), u.provider
-                                ORDER BY SUM(u.input_tokens+u.cache_read_tokens+u.cache_write_tokens+u.output_tokens) DESC
-                                LIMIT 1000'''
-                    models = [dict(row) for row in con.execute(sql)]
-        except sqlite3.OperationalError:
-            models = []
+            groups.extend(_home_groups(h / 'state.db', cutoff, min(budget, start + QUERY_SECONDS)))
+        except sqlite3.Error:  # corrupt, locked, incompatible or over budget: skip this profile only
+            unreadable += 1
+    models = _merge_groups(groups)
     warnings = ['선택 기간에 시작한 세션의 누적값입니다 (모든 로컬 프로필 통합 집계). Hermes 외부 사용은 제외됩니다.',
                 'API 환산액은 실제 청구액이 아닙니다. 캐시 필드가 없는 과거 기록은 0%로 단정하지 않습니다.']
+    if unreadable:
+        warnings.append(f'로컬 프로필 {unreadable}개의 사용 기록을 읽지 못해 집계에서 제외했습니다. 표시 및 합계가 부분 집계입니다.')
     warnings.append('API 환산액: 공식 가격표의 기본 구간 단가 기준. long-context·fast/batch 요율과 과거 가격 변경은 반영하지 않은 참고 추정액입니다.')
     lookup = price_lookup or reference_price
     for row in models:
@@ -316,10 +374,13 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
             row['pricing_reference_adjustments'] = list(getattr(entry, 'reference_adjustments', []))
     if any('search_grounding' in row['pricing_reference_adjustments'] for row in models):
         warnings.append('Gemini Search API 환산액은 토큰 단가 기준이며 Google 검색 요금은 포함하지 않습니다.')
+    # Totals cover every group; only the displayed rows are capped.
     totals: dict[str, Any] = {key: sum(m[key] for m in models) for key in ('api_calls', 'input_tokens', 'output_tokens', 'prompt_tokens', 'cache_read_tokens')}
     priced = [m['api_value_usd'] for m in models if m['api_value_usd'] is not None]
     totals.update(api_value_usd=sum(priced) if priced else None, priced_models=len(priced), models=len(models))
-    if len(models) == 1000:
-        warnings.append('모델 그룹 1,000개 제한에 도달했습니다. 표시 및 합계가 부분 집계일 수 있습니다.')
+    if len(models) > MAX_MODEL_ROWS:
+        warnings.append(f'모델 그룹 {len(models):,}개 중 사용량 상위 {MAX_MODEL_ROWS:,}개만 표시합니다. 합계는 전체 그룹 기준입니다.')
+        models = models[:MAX_MODEL_ROWS]
+    totals['displayed_models'] = len(models)
     return dict(status='ok', fetched_at=now, period_days=days, period_basis='session_started_at',
                 models=models, totals=totals, warnings=warnings)

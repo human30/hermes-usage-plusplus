@@ -38,35 +38,16 @@ def summary(home, days):
     from usage_core import canonical_model
     try:
         timings = read_timing(home, time.time()-days*86400)
-        # Build multi-tier fallback tables from timing data
-        by_model, by_provider = {}, {}
-        for (prov, mod), data in timings.items():
+        # Same model measured on other routes: an explicitly labelled reference only.
+        # No provider-wide or global averages, and no invented defaults: an
+        # unmeasured model keeps avg_tps/avg_latency_s = None.
+        by_model = {}
+        for (_prov, mod), data in timings.items():
             if data.get('timing_samples', 0) > 0 and data.get('sum_dur', 0) > 0:
-                s_dur = data['sum_dur']
-                s_out = data['sum_out']
-                samp = data['timing_samples']
-                # by_model
-                if mod not in by_model:
-                    by_model[mod] = {'sum_out': 0.0, 'sum_dur': 0.0, 'samples': 0}
-                by_model[mod]['sum_out'] += s_out
-                by_model[mod]['sum_dur'] += s_dur
-                by_model[mod]['samples'] += samp
-                # by_provider
-                if prov not in by_provider:
-                    by_provider[prov] = {'sum_out': 0.0, 'sum_dur': 0.0, 'samples': 0}
-                by_provider[prov]['sum_out'] += s_out
-                by_provider[prov]['sum_dur'] += s_dur
-                by_provider[prov]['samples'] += samp
-
-        tot_samples = sum(d['samples'] for d in by_provider.values())
-        tot_dur = sum(d['sum_dur'] for d in by_provider.values())
-        tot_out = sum(d['sum_out'] for d in by_provider.values())
-        global_fallback = {
-            'avg_tps': (tot_out / tot_dur) if tot_dur > 0 else 25.0,
-            'avg_latency_s': (tot_dur / tot_samples) if tot_samples > 0 else 5.0,
-            'timing_samples': tot_samples,
-            'timing_scope': 'global_reference'
-        }
+                agg = by_model.setdefault(canonical_model(mod).casefold(), {'sum_out': 0.0, 'sum_dur': 0.0, 'samples': 0})
+                agg['sum_out'] += data['sum_out']
+                agg['sum_dur'] += data['sum_dur']
+                agg['samples'] += data['timing_samples']
 
         for row in result['models']:
             prov = row['provider']
@@ -74,24 +55,14 @@ def summary(home, days):
             c_mod = canonical_model(row['model']).casefold()
             timing = timings.get((prov, mod)) or timings.get((prov, c_mod))
             if not timing:
-                cand = by_model.get(c_mod) or by_model.get(mod)
-                if cand and cand['sum_dur'] > 0:
+                cand = by_model.get(c_mod)
+                if cand:
                     timing = {
                         'avg_tps': cand['sum_out'] / cand['sum_dur'],
                         'avg_latency_s': cand['sum_dur'] / cand['samples'],
                         'timing_samples': cand['samples'],
                         'timing_scope': 'model_reference'
                     }
-                elif prov in by_provider and by_provider[prov]['sum_dur'] > 0:
-                    p_cand = by_provider[prov]
-                    timing = {
-                        'avg_tps': p_cand['sum_out'] / p_cand['sum_dur'],
-                        'avg_latency_s': p_cand['sum_dur'] / p_cand['samples'],
-                        'timing_samples': p_cand['samples'],
-                        'timing_scope': 'provider_reference'
-                    }
-                else:
-                    timing = global_fallback
             if timing:
                 row.update({k:timing[k] for k in ('avg_tps','avg_latency_s','timing_samples','timing_scope')})
     except Exception:

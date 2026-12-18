@@ -5,8 +5,9 @@ Hermes용 사용량·계정 한도 플러그인. 코어 수정 없이 웹 Dashbo
 ## 기능
 
 - 모델/provider별 main·auxiliary 호출, 입력·출력·reasoning·cache read/write tokens. 같은 제공자·같은 모델은 billing mode가 달라도 한 행으로 합산하고, 표기가 다른 원본 이름은 `변형 통합:` 줄에 남깁니다.
+- 기본 home과 모든 로컬 프로필의 사용 기록을 프로필별로 따로 읽어 합산합니다. 비어 있는 프로필은 건너뛰고, 손상되었거나 읽을 수 없는 프로필은 해당 프로필만 제외한 뒤 경고로 표시합니다. 모델 그룹은 사용량 상위 1,000개까지 표시하며, 합계는 전체 그룹 기준입니다.
 - 관측된 캐시 적중률: `cache_read / (uncached_input + cache_read + cache_write)`
-- 설치 후 측정되는 처리속도: `sum(output_tokens) / sum(API request seconds)`
+- 설치 후 측정되는 처리속도: `sum(output_tokens) / sum(API request seconds)`. 측정 기록이 없는 모델은 "속도 측정 없음"으로 표시하며, 같은 모델을 다른 경로에서 측정한 값은 "참고값"으로 구분합니다.
 - 실제 청구액, Hermes 기록의 추정 비용, 최신 공식 단가의 **API 환산 참고액**을 분리
 - 서비스가 반환한 계정 quota windows, reset time 및 credit 정보
 - 조회 불가·미지원·실패 계정 카드는 숨기고, 표시할 계정이 없으면 해당 영역도 숨김
