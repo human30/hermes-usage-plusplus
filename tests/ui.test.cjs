@@ -398,3 +398,56 @@ test('desktop registers a standalone page and renders the real schema without un
     assert.ok(d.options.every(o => o.queryKey.includes('fixture-profile') && o.queryKey.includes('open')));
   } finally { await ui.close(); }
 });
+
+test('one model expands to independent provider prices and speeds without double-counting sessions', async () => {
+  for (const surface of ['desktop', 'dashboard']) {
+    const data = summary();
+    const common = { ...data.models[0], model: 'gemini-2.5-pro', model_key: 'gemini-2.5-pro',
+      model_sessions: 3, sessions: 2, cache_read_tokens: 0, cache_write_tokens: 0, avg_latency_s: 1, model_variants: [] };
+    data.models = [
+      { ...common, provider: 'google', avg_tps: 80, actual_cost_usd: 0, api_value_usd: 1.25,
+        prompt_tokens: 100, input_tokens: 25, cache_read_tokens: 75 },
+      { ...common, provider: 'openrouter', model: 'Gemini-2.5-Pro', avg_tps: 20,
+        actual_cost_usd: 0.5, api_value_usd: 2.25, prompt_tokens: 200, input_tokens: 200 }
+    ];
+    data.totals = { ...data.totals, models: 2, priced_models: 2, unique_models: 1, fully_priced_models: 1 };
+    const fetcher = async p => p.includes('/summary') ? data : accounts();
+    const d = surface === 'desktop' ? loadDesktop(fetcher) : loadDashboard(fetcher);
+    const ui = await mount(d.Page, surface === 'desktop');
+    try {
+      const rows = () => [...ui.container.querySelectorAll('tbody tr')];
+      assert.equal(rows().length, 1);
+      const top = rows()[0];
+      assert.match(top.textContent, /API 호출 6.*세션 3.*입력 225.*출력 40.*적중률 25%/);
+      assert.match(top.textContent, /실제 청구 \$0\.50API 환산 \$3\.50.*미확인/);
+      assert.doesNotMatch(top.textContent, /tokens\/s/);
+      assert.match(text(ui), /가격 적용 1 \/ 1 모델/);
+      assert.equal(top.querySelector('button').getAttribute('aria-expanded'), 'false');
+      await click(ui, '제공자 2곳 펼치기');
+      assert.equal(top.querySelector('button').getAttribute('aria-expanded'), 'true');
+      assert.equal(rows().length, 3);
+      assert.match(rows()[1].textContent, /google.*\$1\.25.*80 tokens\/s/);
+      assert.match(rows()[2].textContent, /openrouter.*\$2\.25.*20 tokens\/s/);
+      await click(ui, '제공자 2곳 접기');
+      assert.equal(rows().length, 1);
+    } finally { await ui.close(); }
+  }
+});
+
+test('partial values, ambiguous timing and missing distinct sessions stay explicit on both surfaces', async () => {
+  for (const surface of ['desktop', 'dashboard']) {
+    const data = summary();
+    const row = { ...data.models[0], model: 'same', timing_scope: 'mixed_reference' };
+    data.models = [row, { ...row, model: 'SAME', provider: 'other', api_value_usd: 0, actual_cost_usd: null }];
+    const fetcher = async p => p.includes('/summary') ? data : accounts();
+    const d = surface === 'desktop' ? loadDesktop(fetcher) : loadDashboard(fetcher);
+    const ui = await mount(d.Page, surface === 'desktop');
+    try {
+      const top = ui.container.querySelector('tbody tr');
+      assert.match(top.textContent, /세션은 제공자별로 표시/);
+      assert.match(top.textContent, /실제 청구 미확인API 환산 부분 합계 \$0\.00/);
+      await click(ui, '제공자 2곳 펼치기');
+      assert.match(text(ui), /참고값 · 여러 경로가 섞인 측정/);
+    } finally { await ui.close(); }
+  }
+});

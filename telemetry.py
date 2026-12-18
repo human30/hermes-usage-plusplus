@@ -78,15 +78,18 @@ def read_timing(home: Path, cutoff):
                 # row (same session, model and provider), so both resolve to one provider;
                 # an ambiguous or missing route stays unknown.
                 if {'session_id', 'model', 'billing_provider', 'billing_base_url'} <= usage_cols:
-                    r_url = "COALESCE(r.route, '')"
                     route_join = '''LEFT JOIN (SELECT session_id, model, billing_provider,
-                                          CASE WHEN COUNT(DISTINCT billing_base_url)=1 THEN MAX(billing_base_url) ELSE '' END AS route
+                                          COUNT(DISTINCT COALESCE(billing_base_url, '')) AS routes,
+                                          MAX(billing_base_url) AS route
                                       FROM history.session_model_usage GROUP BY session_id, model, billing_provider) r
                                     ON r.session_id=t.session_id AND r.model=t.model AND r.billing_provider=t.provider'''
+                    # A mixed sample can contribute to the model reference only.
+                    provider_col = f"""CASE WHEN r.routes > 1 THEN NULL
+                                      ELSE canonical_provider(t.provider, {s_p}, {s_url}, t.model, r.route) END"""
                 else:
-                    r_url, route_join = "''", ''
+                    route_join = ''
+                    provider_col = f"canonical_provider(t.provider, {s_p}, {s_url}, t.model, '')"
                 con.create_function('canonical_provider', 5, canonical_provider, deterministic=True)
-                provider_col = f"canonical_provider(t.provider, {s_p}, {s_url}, t.model, {r_url})"
                 rows = con.execute(f'''SELECT {provider_col} AS provider,
                                              lower(canonical_model(t.model)) AS model,
                                              COUNT(*) AS timing_samples,

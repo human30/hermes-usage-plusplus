@@ -27,7 +27,7 @@ def canonical_model(model):
     """Collapse aliases, reasoning-effort route names, and dated snapshots onto the model ID."""
     if not isinstance(model, str):
         return model
-    name = model.strip()
+    name = model.replace('\u200b', '').replace('\ufeff', '').strip()
     if name.startswith('google-antigravity/'):
         name = name[19:]
     elif name.startswith('aistudio/'):
@@ -252,7 +252,15 @@ def _home_groups(db_path: Path, cutoff: float, deadline: float) -> list[dict[str
         provider_col = (f"CASE WHEN {verified} THEN 'aistudio2api' "
                         f"ELSE canonical_provider(u.billing_provider, {s_p}, {s_url}, u.model, {u_url}) END")
         sums = ','.join(f'SUM(u.{key}) AS {key}' for key in COUNTERS)
-        sql = f'''SELECT group_key(u.model) AS group_key, {provider_col} AS provider,
+        # Credit a session once per model even when it switches providers.
+        # Only counts leave each profile database, never session identifiers.
+        sql = f'''WITH usage AS (
+                SELECT u.*, {provider_col} AS resolved_provider,
+                       ROW_NUMBER() OVER (PARTITION BY group_key(u.model), u.session_id) AS session_row
+                FROM session_model_usage u JOIN sessions s ON s.id=u.session_id
+                WHERE s.started_at >= ?
+            )
+            SELECT group_key(u.model) AS group_key, u.resolved_provider AS provider,
                 MAX(CASE WHEN canonical_model(u.model)=u.model THEN u.model END) AS exact_model,
                 MAX(u.model) AS max_model,
                 GROUP_CONCAT(DISTINCT NULLIF(TRIM(u.billing_mode), '')) AS billing_mode,
@@ -261,22 +269,25 @@ def _home_groups(db_path: Path, cutoff: float, deadline: float) -> list[dict[str
                 SUM(CASE WHEN u.task='' THEN u.api_call_count ELSE 0 END) AS main_calls,
                 SUM(CASE WHEN u.task!='' THEN u.api_call_count ELSE 0 END) AS aux_calls,
                 COUNT(DISTINCT u.session_id) AS sessions,
+                SUM(u.session_row=1) AS model_sessions,
                 MIN(CASE WHEN u.cost_status='actual' AND u.actual_cost_usd IS NOT NULL THEN 1 ELSE 0 END) AS actual_ok,
                 SUM(u.actual_cost_usd) AS actual_sum,
                 MIN(CASE WHEN u.cost_status IN ('actual','estimated','included') AND u.estimated_cost_usd IS NOT NULL THEN 1 ELSE 0 END) AS estimated_ok,
                 SUM(u.estimated_cost_usd) AS estimated_sum,
                 SUM(u.input_tokens+u.cache_read_tokens+u.cache_write_tokens+u.output_tokens) AS volume
-            FROM session_model_usage u JOIN sessions s ON s.id=u.session_id
-            WHERE s.started_at >= ?
-            GROUP BY group_key(u.model), {provider_col}'''
+            FROM usage u
+            GROUP BY group_key(u.model), u.resolved_provider'''
         return [dict(row) for row in con.execute(sql, (cutoff,))]
 
 
 def _merge_groups(groups) -> list[dict[str, Any]]:
     """Combine per-profile groups into one row per provider+model, largest first."""
     merged: dict[tuple, dict[str, Any]] = {}
+    sessions = {}
     for g in groups:
-        key = (g['group_key'], g['provider'])
+        model_key = g['group_key']
+        sessions[model_key] = sessions.get(model_key, 0) + g['model_sessions']
+        key = (model_key, g['provider'])
         row = merged.get(key)
         if row is None:
             row = merged[key] = dict(provider=g['provider'], exact=None, max_model=None, modes=set(),
@@ -296,8 +307,9 @@ def _merge_groups(groups) -> list[dict[str, Any]]:
         row['actual_sum'] += g['actual_sum'] or 0.0
         row['estimated_sum'] += g['estimated_sum'] or 0.0
     rows = []
-    for row in merged.values():
+    for (model_key, _), row in merged.items():
         rows.append(dict(
+            model_key=model_key, model_sessions=sessions[model_key],
             model=row['exact'] if row['exact'] is not None else canonical_model(row['max_model']),
             provider=row['provider'],
             billing_mode=','.join(sorted(row['modes'])),
@@ -378,9 +390,22 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
     totals: dict[str, Any] = {key: sum(m[key] for m in models) for key in ('api_calls', 'input_tokens', 'output_tokens', 'prompt_tokens', 'cache_read_tokens')}
     priced = [m['api_value_usd'] for m in models if m['api_value_usd'] is not None]
     totals.update(api_value_usd=sum(priced) if priced else None, priced_models=len(priced), models=len(models))
+    # Keep flat provider rows for older clients, but never truncate a
+    # model halfway through its breakdown or reprice combined token counts.
+    by_model = {}
+    for row in models:
+        by_model.setdefault(row['model_key'], []).append(row)
+    totals['unique_models'] = len(by_model)
+    totals['fully_priced_models'] = sum(
+        all(row['api_value_usd'] is not None for row in rows) for rows in by_model.values())
     if len(models) > MAX_MODEL_ROWS:
-        warnings.append(f'모델 그룹 {len(models):,}개 중 사용량 상위 {MAX_MODEL_ROWS:,}개만 표시합니다. 합계는 전체 그룹 기준입니다.')
-        models = models[:MAX_MODEL_ROWS]
+        models = []
+        for rows in sorted(by_model.values(),
+                           key=lambda group: sum(r['prompt_tokens'] + r['output_tokens'] for r in group),
+                           reverse=True):
+            if len(models) + len(rows) <= MAX_MODEL_ROWS:
+                models.extend(rows)
+        warnings.append(f"모델·제공자 조합 {totals['models']:,}개 중 {len(models):,}개를 모델 단위로 표시합니다. 합계는 전체 그룹 기준입니다.")
     totals['displayed_models'] = len(models)
     return dict(status='ok', fetched_at=now, period_days=days, period_basis='session_started_at',
                 models=models, totals=totals, warnings=warnings)

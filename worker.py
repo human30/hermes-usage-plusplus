@@ -42,12 +42,14 @@ def summary(home, days):
         # No provider-wide or global averages, and no invented defaults: an
         # unmeasured model keeps avg_tps/avg_latency_s = None.
         by_model = {}
-        for (_prov, mod), data in timings.items():
+        for (provider, mod), data in timings.items():
             if data.get('timing_samples', 0) > 0 and data.get('sum_dur', 0) > 0:
                 agg = by_model.setdefault(canonical_model(mod).casefold(), {'sum_out': 0.0, 'sum_dur': 0.0, 'samples': 0})
                 agg['sum_out'] += data['sum_out']
                 agg['sum_dur'] += data['sum_dur']
                 agg['samples'] += data['timing_samples']
+                if provider is None:
+                    agg['mixed'] = True
 
         for row in result['models']:
             prov = row['provider']
@@ -61,7 +63,7 @@ def summary(home, days):
                         'avg_tps': cand['sum_out'] / cand['sum_dur'],
                         'avg_latency_s': cand['sum_dur'] / cand['samples'],
                         'timing_samples': cand['samples'],
-                        'timing_scope': 'model_reference'
+                        'timing_scope': 'mixed_reference' if cand.get('mixed') else 'model_reference'
                     }
             if timing:
                 row.update({k:timing[k] for k in ('avg_tps','avg_latency_s','timing_samples','timing_scope')})

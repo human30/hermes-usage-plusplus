@@ -340,6 +340,37 @@ class ProviderInferenceTests(unittest.TestCase):
 
 
 class ProfileAggregationTests(unittest.TestCase):
+    def test_model_sessions_deduplicate_providers_within_each_profile(self):
+        from usage_core import build_summary
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            write_routes(base, [('s', 'nous', ''), ('later', 'custom', '')], [
+                ('s', 'gemini-3.8-flash-high', 'nous', 3, ''),
+                ('s', 'Gemini-3.8-flash', 'custom', 4, 'http://localhost:4000/v1'),
+                ('later', 'gemini-3.8-flash\u200b', 'custom', 5, ''),
+            ])
+            write_routes(base / 'profiles' / 'a', [('s', 'nous', '')],
+                         [('s', 'gemini-3.8-flash', 'nous', 2, '')])
+            result = build_summary(base, 7, now=1000010)
+            self.assertEqual(result['totals']['unique_models'], 1)
+            self.assertEqual(result['totals']['api_calls'], 14)
+            self.assertEqual({r['model_key'] for r in result['models']}, {'gemini-3.8-flash'})
+            self.assertEqual({r['provider']: (r['sessions'], r['model_sessions']) for r in result['models']},
+                             {'nous': (2, 3), 'custom': (2, 3)})
+
+    def test_display_limit_keeps_full_provider_breakdowns(self):
+        from unittest.mock import patch
+        from usage_core import build_summary
+        with tempfile.TemporaryDirectory() as tmp, patch('usage_core.MAX_MODEL_ROWS', 2):
+            home = Path(tmp)
+            write_routes(home, [('s', 'nous', '')], [
+                ('s', 'model-a', 'nous', 1, ''), ('s', 'model-b', 'nous', 2, ''),
+                ('s', 'model-b', 'custom', 3, 'http://localhost:4000/v1')])
+            result = build_summary(home, 7, now=1000010)
+            self.assertEqual([r['model'] for r in result['models']], ['model-b', 'model-b'])
+            self.assertEqual(result['totals']['unique_models'], 2)
+            self.assertEqual(result['totals']['api_calls'], 6)
+
     def test_empty_and_corrupt_profiles_are_isolated(self):
         from usage_core import build_summary
         with tempfile.TemporaryDirectory() as tmp:

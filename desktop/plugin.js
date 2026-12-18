@@ -11,6 +11,7 @@ const money = v => finite(v) ? `$${moneyFormat.format(v)}` : '미확인';
 // Speed is shown only when measured. A same-model reference from another route is labelled as such.
 const speedCell = m => !finite(m.avg_tps) ? ['속도 측정 없음'] : [`평균 ${number(m.avg_tps)} tokens/s`,
   h('p', null, `평균 요청 시간 ${number(m.avg_latency_s)}초`), h('p', null, `timing 표본 ${number(m.timing_samples)}`),
+  m.timing_scope === 'mixed_reference' ? h('p', { className: 'usage-plus-muted' }, '참고값 · 여러 경로가 섞인 측정') :
   m.timing_scope === 'model_reference' ? h('p', { className: 'usage-plus-muted' }, '참고값: 같은 모델의 다른 경로 측정') : null];
 const priceBasis = b => ({ route: '제공자 공식 카탈로그', provider_reference: '제공자 API 참조',
   native_reference: '모델 공식 API' })[b] || '단가 미확인';
@@ -76,6 +77,12 @@ const usageCSS = `
 .usage-plus thead th { color: var(--up-muted); font-size: 11px; font-weight: 600; padding-top: 9px; padding-bottom: 9px; white-space: nowrap; background: var(--up-soft); border-bottom: 1px solid var(--up-line); }
 .usage-plus th:first-child { padding-left: 16px; min-width: 170px; max-width: 260px; overflow-wrap: anywhere; }
 .usage-plus tbody th { font-weight: 600; font-size: 13px; }
+.usage-plus .usage-plus-toggle { display: block; color: inherit; text-align: left; padding: 0; border: none; font: inherit; overflow-wrap: anywhere; }
+.usage-plus .usage-plus-toggle span { display: block; margin-top: 5px; font-size: 12px; font-weight: 500; color: var(--up-accent); }
+.usage-plus .usage-plus-toggle span::before { content: '▸ '; }
+.usage-plus .usage-plus-toggle[aria-expanded="true"] span::before { content: '▾ '; }
+.usage-plus .usage-plus-provider { background: var(--up-soft); }
+.usage-plus .usage-plus-provider th:first-child { padding-left: 30px; box-shadow: inset 3px 0 var(--up-accent); }
 .usage-plus tbody th p { font-weight: 400; margin-top: 3px; }
 .usage-plus td { font-weight: 600; font-size: 12.5px; color: var(--up-text); }
 .usage-plus td > p { font-weight: 400; font-size: 11.5px; color: var(--up-muted); margin-top: 3px; }
@@ -123,38 +130,87 @@ function AccountCards({ data }) {
         h('p', { className: 'usage-plus-muted' }, `초기화: ${date(w.reset_at)}`), w.detail ? h('p', null, String(w.detail)) : null)) : h('p', null, '잔여 한도 미확인 — 0으로 간주하지 않습니다.'),
       ...(Array.isArray(a.details) ? a.details : []).map((d, j) => h('p', { key: `detail-${j}` }, `제공자 계정 정보: ${String(d)}`))))) : h('p', null, '표시할 계정 정보가 없습니다.'));
 }
-function ModelTable({ data }) {
-  const models = Array.isArray(data?.models) ? data.models : [];
+// Provider rows are priced independently. Combine their results only for display.
+function modelGroups(rows) {
+  const grouped = new Map();
+  for (const row of rows) {
+    const key = row.model_key ?? String(row.model).replace(/[\u200b\ufeff]/g, '').trim().toLowerCase();
+    if (!grouped.has(key)) grouped.set(key, []);
+    grouped.get(key).push(row);
+  }
+  return Array.from(grouped, ([key, providers]) => ({
+    key, providers, total: providers.length === 1 ? providers[0] : modelTotal(providers)
+  })).sort((a, b) => (b.total.prompt_tokens + b.total.output_tokens) - (a.total.prompt_tokens + a.total.output_tokens));
+}
+
+function modelTotal(rows) {
+  // Older agents only know per-provider sessions. Adding them could count a session twice.
+  const total = { model: rows[0].model, sessions: rows[0].model_sessions };
+  for (const field of ['api_calls', 'main_calls', 'aux_calls', 'input_tokens', 'output_tokens',
+                       'reasoning_tokens', 'prompt_tokens', 'cache_read_tokens', 'cache_write_tokens',
+                       'actual_cost_usd', 'estimated_cost_usd']) {
+    total[field] = rows.every(row => finite(row[field])) ? rows.reduce((n, row) => n + row[field], 0) : null;
+  }
+  const priced = rows.filter(row => finite(row.api_value_usd));
+  total.api_value_usd = priced.length ? priced.reduce((n, row) => n + row.api_value_usd, 0) : null;
+  total.partial = priced.length > 0 && priced.length < rows.length;
+  const observed = total.cache_read_tokens > 0 || total.cache_write_tokens > 0;
+  total.cache_hit_pct = observed && total.prompt_tokens > 0 ? 100 * total.cache_read_tokens / total.prompt_tokens : null;
+  return total;
+}
+
+function UsageRow({ m, heading, detail, combined }) {
+  return h('tr', { className: detail ? 'usage-plus-provider' : undefined },
+    h('th', { scope: 'row' }, heading,
+      !combined ? h('p', { className: 'usage-plus-muted' }, detail ? billingLabel(m) : `${m.provider || '미확인'} · ${billingLabel(m)}`) : null,
+      Array.isArray(m.model_variants) && m.model_variants.length > 1
+        ? h('p', { className: 'usage-plus-muted' }, `변형 통합: ${m.model_variants.join(' · ')}`) : null),
+    h('td', null, `API 호출 ${number(m.api_calls)}`, h('p', null, `main ${number(m.main_calls)} / aux ${number(m.aux_calls)}`),
+      h('p', null, combined && !finite(m.sessions) ? '세션은 제공자별로 표시' : `세션 ${number(m.sessions)}`)),
+    h('td', null, `입력 ${number(m.input_tokens)}`, h('p', null, `출력 ${number(m.output_tokens)}`), h('p', null, `reasoning ${number(m.reasoning_tokens)}`)),
+    h('td', null, `캐시 읽기 ${number(m.cache_read_tokens)}`, h('p', null, `캐시 쓰기 ${number(m.cache_write_tokens)}`), h('p', null, `prompt ${number(m.prompt_tokens)}`),
+      h('p', null, `적중률 ${finite(m.cache_hit_pct) ? number(m.cache_hit_pct) + '%' : '미보고 / 미확인'}`)),
+    h('td', null, h('p', null, `실제 청구 ${money(m.actual_cost_usd)}`), h('p', null, `API 환산${m.partial ? ' 부분 합계' : ''} ${money(m.api_value_usd)}`),
+      h('p', { className: 'usage-plus-muted' }, `추정 비용 (실제 청구 아님) ${money(m.estimated_cost_usd)}`),
+      !combined ? h('p', { className: 'usage-plus-muted' }, `단가 기준 ${priceBasis(m.pricing_basis)}${m.pricing_provider ? ` · ${m.pricing_provider}/${m.pricing_model}` : ''}`) : null),
+    combined ? h('td', null, '제공자별로 표시') : h('td', null, ...speedCell(m)));
+}
+
+function ModelRows({ group }) {
+  const [open, setOpen] = React.useState(false);
+  const { total, providers } = group;
+  if (providers.length === 1) return h(UsageRow, { m: total, heading: String(total.model) });
+  const heading = h('button', { type: 'button', className: 'usage-plus-toggle', 'aria-expanded': open,
+    onClick: () => setOpen(value => !value) },
+    String(total.model), h('span', null, `제공자 ${number(providers.length)}곳 ${open ? '접기' : '펼치기'}`));
+  return h(React.Fragment, null,
+    h(UsageRow, { m: total, heading, combined: true }),
+    open && providers.map(row => h(UsageRow, { key: row.provider, m: row, detail: true, heading: row.provider || '미확인' })));
+}
+
+function ModelTable({ groups }) {
   const headers = ['모델 / 제공자', '호출 / 세션', '입력·출력 tokens', '캐시 / prompt tokens', '금액 (USD)', '요청 속도 / 시간'];
   return h('section', { className: 'usage-plus-section', 'aria-label': '모델별 사용량' }, h('h2', null, '모델별 사용량'),
     h('div', { className: 'usage-plus-table-scroll', tabIndex: 0, role: 'region', 'aria-label': '모델 표 가로 스크롤' },
       h('table', null,
         h('caption', null, '모델별 사용량 (기간 내 누적)'),
         h('thead', null, h('tr', null, ...headers.map(v => h('th', { key: v, scope: 'col' }, v)))),
-        h('tbody', null, ...models.map((m, i) => h('tr', { key: `${m.provider}-${m.model}-${i}` },
-          h('th', { scope: 'row' }, String(m.model), h('p', { className: 'usage-plus-muted' }, `${m.provider || '미확인'} · ${billingLabel(m)}`),
-            Array.isArray(m.model_variants) && m.model_variants.length > 1
-              ? h('p', { className: 'usage-plus-muted' }, `변형 통합: ${m.model_variants.join(' · ')}`) : null),
-          h('td', null, `API 호출 ${number(m.api_calls)}`, h('p', null, `main ${number(m.main_calls)} / aux ${number(m.aux_calls)}`), h('p', null, `세션 ${number(m.sessions)}`)),
-          h('td', null, `입력 (캐시 제외) ${number(m.input_tokens)}`, h('p', null, `출력 ${number(m.output_tokens)}`), h('p', null, `reasoning ${number(m.reasoning_tokens)}`)),
-          h('td', null, `캐시 읽기 ${number(m.cache_read_tokens)}`, h('p', null, `캐시 쓰기 ${number(m.cache_write_tokens)}`), h('p', null, `prompt ${number(m.prompt_tokens)}`),
-            h('p', null, `적중률 ${finite(m.cache_hit_pct) ? number(m.cache_hit_pct) + '%' : '미보고 / 미확인'} · ${m.cache_status || '상태 미확인'}`)),
-          h('td', null, h('p', null, `실제 청구 ${money(m.actual_cost_usd)}`), h('p', null, `API 환산 ${money(m.api_value_usd)}`),
-            h('p', { className: 'usage-plus-muted' }, `추정 비용 (실제 청구 아님) ${money(m.estimated_cost_usd)}`),
-            h('p', { className: 'usage-plus-muted' }, `단가 기준 ${priceBasis(m.pricing_basis)}${m.pricing_provider ? ` · ${m.pricing_provider}/${m.pricing_model}` : ''}`)),
-          h('td', null, ...speedCell(m))))))),
-    !models.length ? h('p', null, '선택한 기간에 표시할 모델이 없습니다.') : null);
+        h('tbody', null, groups.map(group => h(ModelRows, { key: group.key, group }))))),
+    !groups.length ? h('p', null, '선택한 기간에 표시할 모델이 없습니다.') : null);
 }
-function PricingStatus({ data, models }) {
+function PricingStatus({ data, groups }) {
   if (!data) return null;
-  const unpriced = models.filter(m => !finite(m.api_value_usd));
-  const show = unpriced.slice(0, 8).map(m => `${m.provider || '제공자 미확인'}/${m.model}`).join(', ');
+  const unpriced = groups.filter(g => g.providers.some(m => !finite(m.api_value_usd)));
+  const show = unpriced.slice(0, 8).map(g => {
+    const missing = g.providers.filter(m => !finite(m.api_value_usd)).map(m => m.provider || '제공자 미확인');
+    return `${missing.join(' · ')}/${g.total.model}`;
+  }).join(', ');
   return h('section', { className: 'usage-plus-section', 'aria-label': '공식 가격 자동 갱신' },
     h('h2', null, '공식 가격 자동 갱신'),
     h('p', null, `일일 갱신 · 저장 가격 ${number(data.price_count)}개 · ${data.stale ? '가격 오래됨 / 미확인' : '가격 최신'}`),
     h('p', { className: unpriced.length ? 'usage-plus-warning' : 'usage-plus-muted' },
       unpriced.length ? `가격 미확인 모델 ${number(unpriced.length)}개: ${show}${unpriced.length > 8 ? ` 외 ${number(unpriced.length - 8)}개` : ''}`
-        : `가격 표기 완료 · 이 화면의 모델 ${number(models.length)}개 모두 공식 단가가 있습니다.`),
+        : `가격 표기 완료 · 이 화면의 모델 ${number(groups.length)}개 모두 공식 단가가 있습니다.`),
     ...Object.entries(data.sources || {}).map(([name, info]) => h('p', { key: name, className: info.status !== 'ok' || info.stale ? 'usage-plus-warning' : 'usage-plus-muted' },
       `${name}: ${info.status === 'ok' ? '정상' : '갱신 실패 — 마지막 정상 단가 유지'} · ${number(info.count)}개 · 마지막 정상 확인 ${date(info.checked_at)}${info.stale ? ' · 가격 오래됨' : ''}`)),
     data.notice ? h('p', { className: 'usage-plus-muted' }, String(data.notice)) : null);
@@ -165,7 +221,7 @@ function UsageNotes({ days, summary, accounts }) {
   return h('section', { className: 'usage-plus-section usage-plus-notes', 'aria-label': '안내 및 참고사항' }, h('h2', null, '안내 및 참고사항'),
     h('p', { className: 'usage-plus-muted' }, `최근 ${days}일 안에 시작한 세션의 전체 생애 누적 사용량입니다 (session_started_at 기준). 정확한 일별 지출이 아닙니다. 기간 밖에서 발생한 해당 세션의 사용량도 포함됩니다.`),
     h('p', { className: 'usage-plus-muted' }, '입력 tokens는 캐시 제외 · prompt tokens는 입력 + 캐시 읽기 + 캐시 쓰기. 과거 캐시 0은 미보고일 수 있으며 0% 적중의 증거가 아닙니다.'),
-    h('p', { className: 'usage-plus-muted' }, '같은 제공자·같은 모델은 한 행입니다. 결제 방식이 여러 개면 모두 표기하고, Gemini 추론 단계(high·low 등)와 대소문자만 다른 표기는 같은 모델로 묶어 변형으로 남깁니다.'),
+    h('p', { className: 'usage-plus-muted' }, '같은 모델은 한 행에 합산합니다. 여러 제공자를 사용한 모델을 펼치면 제공자별 결제 방식, 단가와 속도를 볼 수 있습니다. 같은 세션이 여러 제공자를 사용해도 모델 합계에서는 한 번만 셉니다.'),
     h('p', { className: 'usage-plus-muted' }, 'API 환산은 가격 스냅샷 기준이며 실제 청구액이 아닙니다. 미확인 모델 비용은 합산하지 않습니다.'),
     h('p', { className: 'usage-plus-muted' }, '계정 잔액·크레딧은 제공자가 전달한 값이며, 실제 청구 합계나 API 환산액이 아닙니다. 모델 범위와 계정 공유 한도를 구분합니다.'),
     h('details', { className: 'usage-plus-note usage-plus-muted' }, h('summary', null, '요청 속도와 표본 안내'), h('p', null, 'provider/model 전체 속도 (billing mode 공통 표본) = 출력 tokens / 전체 API 요청 시간 (first-token latency 포함). 순수 decode tokens/s가 아닙니다. timing 표본은 새로 수집한 요청에만 있습니다.')),
@@ -175,6 +231,9 @@ function UsageNotes({ days, summary, accounts }) {
 }
 function UsageView({ days, setDays, summary, accounts, refresh }) {
   const t = summary.data?.totals;
+  const groups = React.useMemo(() => modelGroups(summary.data?.models || []), [summary.data?.models]);
+  const complete = t?.fully_priced_models ?? t?.priced_models;
+  const count = t?.unique_models ?? t?.models;
   return h('section', { className: 'usage-plus', 'aria-label': 'Usage+ 사용량 분석' }, h('style', null, usageCSS),
     h('header', { className: 'usage-plus-header' }, h('h1', null, 'Usage+ · 사용량과 계정 한도'),
       h('div', { role: 'group', 'aria-label': '기간 선택', className: 'usage-plus-toolbar' },
@@ -183,11 +242,12 @@ function UsageView({ days, setDays, summary, accounts, refresh }) {
     h(QueryStatus, { title: '사용량', query: summary }), h(QueryStatus, { title: '계정', query: accounts }),
     t ? h('div', { className: 'usage-plus-grid usage-plus-metrics' },
       h('article', { className: 'usage-plus-metric' }, h('h2', null, 'API 호출'), h('strong', null, number(t.api_calls)), h('p', null, `입력 (캐시 제외) ${number(t.input_tokens)} · 출력 ${number(t.output_tokens)}`), h('p', null, `prompt ${number(t.prompt_tokens)} · 캐시 읽기 ${number(t.cache_read_tokens)}`)),
-      h('article', { className: 'usage-plus-metric' }, h('h2', null, `API 환산 ${t.priced_models < t.models ? '부분 합계' : '합계'}`), h('strong', null, money(t.api_value_usd)), h('p', null, `가격 적용 ${number(t.priced_models)} / ${number(t.models)} 모델`))) : null,
-    h(AccountCards, { data: accounts.data }), h(ModelTable, { data: summary.data }),
-    h(PricingStatus, { data: summary.data?.pricing, models: summary.data?.models || [] }),
+      h('article', { className: 'usage-plus-metric' }, h('h2', null, `API 환산 ${complete < count ? '부분 합계' : '합계'}`), h('strong', null, money(t.api_value_usd)), h('p', null, `가격 적용 ${number(complete)} / ${number(count)} ${t.unique_models == null ? '모델·제공자 조합' : '모델'}`))) : null,
+    h(AccountCards, { data: accounts.data }), h(ModelTable, { groups }),
+    h(PricingStatus, { data: summary.data?.pricing, groups }),
     h(UsageNotes, { days, summary: summary.data, accounts: accounts.data }));
 }
+
 function DesktopUsage({ ctx }) {
   const [days, setDays] = React.useState(30);
   const profile = useValue(host.state.profile);

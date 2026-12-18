@@ -1,6 +1,8 @@
 export type PeriodDays = 7 | 30 | 90;
 
 export interface ModelUsage {
+  model_key?: string;
+  model_sessions?: number;
   model: string;
   provider: string;
   billing_mode: 'subscription' | 'api' | 'included' | 'free' | string;
@@ -32,6 +34,8 @@ export interface ModelUsage {
 }
 
 export interface UsageTotals {
+  unique_models?: number;
+  fully_priced_models?: number;
   api_calls: number;
   input_tokens: number;
   output_tokens: number;

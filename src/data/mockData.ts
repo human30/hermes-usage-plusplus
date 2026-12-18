@@ -164,7 +164,7 @@ const BASE_MODELS_30D: ModelUsage[] = [
     pricing_source: 'Anthropic Docs Official Pricing',
     pricing_version: 'snapshot-2026-10-27',
     pricing_source_url: 'https://platform.claude.com/docs/en/about-claude/pricing',
-    pricing_basis: 'official_reference',
+    pricing_basis: 'native_reference',
     avg_tps: 64.2,
     avg_latency_s: 3.4,
     timing_samples: 342
@@ -191,10 +191,34 @@ const BASE_MODELS_30D: ModelUsage[] = [
     pricing_source: 'Google Gemini Official Pricing',
     pricing_version: 'snapshot-2026-10-27',
     pricing_source_url: 'https://ai.google.dev/gemini-api/docs/pricing',
-    pricing_basis: 'official_reference',
+    pricing_basis: 'native_reference',
     avg_tps: 82.5,
     avg_latency_s: 2.1,
     timing_samples: 198
+  },
+  {
+    model: 'gemini-2.5-pro',
+    provider: 'openrouter',
+    billing_mode: 'api',
+    api_calls: 74,
+    main_calls: 60,
+    aux_calls: 14,
+    sessions: 12,
+    input_tokens: 240000,
+    output_tokens: 50000,
+    reasoning_tokens: 9000,
+    cache_read_tokens: 120000,
+    cache_write_tokens: 0,
+    prompt_tokens: 360000,
+    cache_hit_pct: 33.33,
+    cache_status: 'observed',
+    actual_cost_usd: 0.83,
+    estimated_cost_usd: 0.83,
+    api_value_usd: 0.83,
+    pricing_basis: 'route',
+    avg_tps: 65.1,
+    avg_latency_s: 3.2,
+    timing_samples: 74
   },
   {
     model: 'gpt-4o',
@@ -218,7 +242,7 @@ const BASE_MODELS_30D: ModelUsage[] = [
     pricing_source: 'OpenAI Developers Official Pricing',
     pricing_version: 'snapshot-2026-10-27',
     pricing_source_url: 'https://developers.openai.com/api/docs/pricing',
-    pricing_basis: 'official_reference',
+    pricing_basis: 'native_reference',
     avg_tps: 71.0,
     avg_latency_s: 2.5,
     timing_samples: 145
@@ -245,7 +269,7 @@ const BASE_MODELS_30D: ModelUsage[] = [
     pricing_source: 'OpenAI Developers Official Pricing',
     pricing_version: 'snapshot-2026-10-27',
     pricing_source_url: 'https://developers.openai.com/api/docs/pricing',
-    pricing_basis: 'official_reference',
+    pricing_basis: 'native_reference',
     avg_tps: 95.8,
     avg_latency_s: 1.8,
     timing_samples: 88
@@ -272,7 +296,7 @@ const BASE_MODELS_30D: ModelUsage[] = [
     pricing_source: 'Google Gemini Official Pricing',
     pricing_version: 'snapshot-2026-10-27',
     pricing_source_url: 'https://ai.google.dev/gemini-api/docs/pricing',
-    pricing_basis: 'official_reference',
+    pricing_basis: 'native_reference',
     avg_tps: 135.4,
     avg_latency_s: 0.9,
     timing_samples: 412
@@ -299,7 +323,7 @@ const BASE_MODELS_30D: ModelUsage[] = [
     pricing_source: 'DeepSeek Official Pricing (Peak Base)',
     pricing_version: 'snapshot-2026-10-27',
     pricing_source_url: 'https://api-docs.deepseek.com/quick_start/pricing/',
-    pricing_basis: 'official_reference',
+    pricing_basis: 'native_reference',
     avg_tps: 58.4,
     avg_latency_s: 2.8,
     timing_samples: 95
@@ -326,7 +350,7 @@ const BASE_MODELS_30D: ModelUsage[] = [
     pricing_source: 'Nous Research Models API',
     pricing_version: 'snapshot-2026-10-27',
     pricing_source_url: 'https://inference-api.nousresearch.com/v1/models',
-    pricing_basis: 'official_reference',
+    pricing_basis: 'native_reference',
     avg_tps: 42.1,
     avg_latency_s: 4.2,
     timing_samples: 38
@@ -400,6 +424,11 @@ export const getSummaryData = (days: PeriodDays): SummaryData => {
     };
   });
 
+  // The sample providers use disjoint sessions.
+  const sessions = new Map<string, number>();
+  for (const row of models) sessions.set(row.model, (sessions.get(row.model) ?? 0) + row.sessions);
+  for (const row of models) row.model_sessions = sessions.get(row.model);
+  const unpriced = new Set(models.filter(m => m.api_value_usd == null).map(m => m.model));
   const pricedModels = models.filter(m => m.api_value_usd != null);
   const totalApiValue = pricedModels.length > 0 
     ? Number(pricedModels.reduce((acc, m) => acc + (m.api_value_usd || 0), 0).toFixed(4))
@@ -412,6 +441,8 @@ export const getSummaryData = (days: PeriodDays): SummaryData => {
     prompt_tokens: models.reduce((a, m) => a + m.prompt_tokens, 0),
     cache_read_tokens: models.reduce((a, m) => a + m.cache_read_tokens, 0),
     api_value_usd: totalApiValue,
+    unique_models: sessions.size,
+    fully_priced_models: sessions.size - unpriced.size,
     priced_models: pricedModels.length,
     models: models.length
   };

@@ -166,6 +166,24 @@ class WorkerSpeedTests(unittest.TestCase):
 
 
 class TimingRouteTests(unittest.TestCase):
+    def test_ambiguous_routes_never_become_provider_measurements(self):
+        from test_core import write_routes, POOL
+        from telemetry import save_record
+        from unittest.mock import patch
+        import worker
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            write_routes(home, [('s', 'agy-gw', POOL)], [
+                ('s', 'gemini-3.8-flash', 'custom', 1, POOL),
+                ('s', 'gemini-3.8-flash', 'custom', 1, 'http://localhost:4000/v1')])
+            save_record(home, ('s', 'req', 'custom', 'gemini-3.8-flash', 1000000, 2, 100))
+            with patch('time.time', return_value=1000010):
+                result = worker.summary(home, 7)
+            self.assertEqual(len(result['models']), 2)
+            for row in result['models']:
+                self.assertEqual(row['timing_scope'], 'mixed_reference')
+                self.assertEqual(row['avg_tps'], 50)
+
     def test_timing_follows_the_usage_row_route_not_the_session_pool(self):
         import sqlite3
         from telemetry import make_record, save_record, read_timing
