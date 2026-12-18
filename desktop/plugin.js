@@ -8,6 +8,10 @@ const numberFormat = new Intl.NumberFormat('ko-KR', { maximumFractionDigits: 2 }
 const moneyFormat = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 });
 const number = v => finite(v) ? numberFormat.format(v) : '미확인';
 const money = v => finite(v) ? `$${moneyFormat.format(v)}` : '미확인';
+// Speed is shown only when measured. A same-model reference from another route is labelled as such.
+const speedCell = m => !finite(m.avg_tps) ? ['속도 측정 없음'] : [`평균 ${number(m.avg_tps)} tokens/s`,
+  h('p', null, `평균 요청 시간 ${number(m.avg_latency_s)}초`), h('p', null, `timing 표본 ${number(m.timing_samples)}`),
+  m.timing_scope === 'model_reference' ? h('p', { className: 'usage-plus-muted' }, '참고값: 같은 모델의 다른 경로 측정') : null];
 const priceBasis = b => ({ route: '제공자 공식 카탈로그', provider_reference: '제공자 API 참조',
   native_reference: '모델 공식 API' })[b] || '단가 미확인';
 // One row per provider+model: every billing mode of that model is shown, never split apart.
@@ -138,7 +142,7 @@ function ModelTable({ data }) {
           h('td', null, h('p', null, `실제 청구 ${money(m.actual_cost_usd)}`), h('p', null, `API 환산 ${money(m.api_value_usd)}`),
             h('p', { className: 'usage-plus-muted' }, `추정 비용 (실제 청구 아님) ${money(m.estimated_cost_usd)}`),
             h('p', { className: 'usage-plus-muted' }, `단가 기준 ${priceBasis(m.pricing_basis)}${m.pricing_provider ? ` · ${m.pricing_provider}/${m.pricing_model}` : ''}`)),
-          h('td', null, `평균 ${number(m.avg_tps)} tokens/s`, h('p', null, `평균 요청 시간 ${number(m.avg_latency_s)}초`), h('p', null, `timing 표본 ${number(m.timing_samples)}`))))))),
+          h('td', null, ...speedCell(m))))))),
     !models.length ? h('p', null, '선택한 기간에 표시할 모델이 없습니다.') : null);
 }
 function PricingStatus({ data, models }) {

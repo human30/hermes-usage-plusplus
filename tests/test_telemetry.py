@@ -103,4 +103,65 @@ class TelemetryTests(unittest.TestCase):
         ctx=Context(); module.register(ctx)
         self.assertEqual(set(ctx.hooks), {'post_api_request','post_auxiliary_call'})
 
+
+class WorkerSpeedTests(unittest.TestCase):
+    def _home(self, tmp):
+        import sqlite3, time
+        from telemetry import make_record, save_record
+        home = Path(tmp)
+        now = time.time()
+        con = sqlite3.connect(home / 'state.db')
+        con.executescript("""
+            CREATE TABLE sessions(id TEXT PRIMARY KEY, started_at REAL, model TEXT);
+            CREATE TABLE session_model_usage(session_id TEXT, model TEXT, billing_provider TEXT,
+                billing_mode TEXT, task TEXT, api_call_count INTEGER, input_tokens INTEGER,
+                output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+                reasoning_tokens INTEGER, estimated_cost_usd REAL, actual_cost_usd REAL, cost_status TEXT);
+        """)
+        con.execute("INSERT INTO sessions VALUES('s', ?, 'gemini-3.8-flash')", (now,))
+        con.executemany('INSERT INTO session_model_usage VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', [
+            ('s', 'gemini-3.8-flash', 'antigravity-oauth', '', '', 2, 10, 5, 0, 0, 0, None, None, 'unknown'),
+            ('s', 'gemini-3.8-flash', 'google', '', '', 1, 10, 5, 0, 0, 0, None, None, 'unknown'),
+            ('s', 'qwen3-coder', 'nous', '', '', 1, 10, 5, 0, 0, 0, None, None, 'unknown'),
+        ])
+        con.commit()
+        con.close()
+        for index, duration in enumerate([2.0, 6.0]):
+            save_record(home, make_record(dict(api_request_id=f'r{index}', session_id='s',
+                model='gemini-3.8-flash', provider='antigravity-oauth', api_duration=duration,
+                started_at=now, usage={'output_tokens': 200})))
+        return home
+
+    def test_unmeasured_models_get_no_invented_speed(self):
+        import worker
+        with tempfile.TemporaryDirectory() as tmp:
+            result = worker.summary(self._home(tmp), 7)
+            rows = {(r['provider'], r['model']): r for r in result['models']}
+            measured = rows[('antigravity-oauth', 'gemini-3.8-flash')]
+            self.assertEqual(measured['timing_scope'], 'provider_model')
+            self.assertEqual(measured['avg_tps'], 400 / 8)
+            self.assertEqual(measured['avg_latency_s'], 4)
+            # Same model on another route: a labelled reference, never a measurement.
+            reference = rows[('google', 'gemini-3.8-flash')]
+            self.assertEqual(reference['timing_scope'], 'model_reference')
+            self.assertEqual(reference['avg_tps'], 400 / 8)
+            # No provider-wide or global default for a model nobody measured.
+            unmeasured = rows[('nous', 'qwen3-coder')]
+            self.assertIsNone(unmeasured['avg_tps'])
+            self.assertIsNone(unmeasured['avg_latency_s'])
+            self.assertEqual(unmeasured['timing_samples'], 0)
+            self.assertNotIn('timing_scope', unmeasured)
+
+    def test_no_timing_history_leaves_every_speed_unknown(self):
+        import os
+        import worker
+        with tempfile.TemporaryDirectory() as tmp:
+            home = self._home(tmp)
+            os.remove(home / 'cache' / 'usage-plus' / 'metrics.db')
+            result = worker.summary(home, 7)
+            self.assertTrue(result['models'])
+            for row in result['models']:
+                self.assertIsNone(row['avg_tps'], row['model'])
+                self.assertIsNone(row['avg_latency_s'], row['model'])
+
 if __name__ == '__main__': unittest.main()

@@ -49,40 +49,55 @@ def canonical_model(model):
     return name
 
 
+ANTIGRAVITY_PROVIDERS = frozenset({'antigravity-oauth', 'antigravity-pool', 'google-antigravity', 'agy-gw'})
+ANTIGRAVITY_MODEL_HINTS = ('gemini-', 'claude-', 'argon', 'gpt-oss')
+ANTIGRAVITY_GATEWAY_PORT = 18080
+# Gateways identified by their API host (exact host or a subdomain of it).
+SESSION_GATEWAYS = frozenset({'river', 'thehive', 'openai-codex', 'openrouter', 'nous'})
+GATEWAY_HOSTS = (('deploy.com', 'thehive'), ('thehive.ai', 'thehive'),
+                 ('river.ai', 'river'), ('chatgpt.com', 'openai-codex'))
+
+
+def _host_matches(host: str, domain: str) -> bool:
+    return host == domain or host.endswith('.' + domain)
+
+
 @functools.lru_cache(maxsize=1024)
 def canonical_provider(u_prov: str = '', s_prov: str = '', base_url: str = '', model: str = '') -> str:
-    """Resolve the definitive billing provider so sessions and usage records never fragment."""
+    """Resolve the definitive billing provider so sessions and usage records never fragment.
+
+    Only recorded evidence is used: the usage row's provider, then the session's
+    provider, then the route's host/port. A model name alone never assigns a
+    provider; an unidentified generic route stays 'custom'.
+    """
+    from urllib.parse import urlsplit
     u = (u_prov or '').strip()
     s = (s_prov or '').strip()
     url = (base_url or '').strip().lower()
     m = (model or '').strip().lower()
+    pool_model = any(k in m for k in ANTIGRAVITY_MODEL_HINTS)
 
-    # Explicit antigravity / google pool aliases
-    if u in ('antigravity-oauth', 'antigravity-pool', 'google-antigravity', 'agy-gw'):
+    if u in ANTIGRAVITY_PROVIDERS:
         return 'antigravity-oauth'
-    if s in ('antigravity-oauth', 'antigravity-pool', 'google-antigravity', 'agy-gw'):
-        if any(k in m for k in ('gemini-', 'claude-', 'argon', 'gpt-oss')):
-            return 'antigravity-oauth'
-
-    # Direct recorded provider takes precedence if it is a specific known provider
-    if u in ('river', 'thehive', 'openai-codex', 'openrouter', 'nous'):
+    if u and u != 'custom':
         return u
-    # If u is generic ('custom' or empty), look at session context or routing
-    if not u or u == 'custom':
-        if s in ('river', 'thehive', 'openai-codex', 'openrouter', 'nous'):
-            return s
-        if 'deploy.com' in url or 'thehive.ai' in url:
-            return 'thehive'
-        if 'river.ai' in url:
-            return 'river'
-        if 'chatgpt.com' in url:
-            return 'openai-codex'
-        if '18080' in url or 'agy://' in url:
-            if any(k in m for k in ('gemini-', 'claude-', 'argon', 'gpt-oss')):
-                return 'antigravity-oauth'
-            return s or 'antigravity-oauth'
-        # Model-specific inference for Gemini/Claude pool models
-        if any(k in m for k in ('gemini-', 'claude-', 'argon')):
+    if s in ANTIGRAVITY_PROVIDERS:
+        return 'antigravity-oauth' if pool_model else s
+    # An unrecorded row inherits its session's provider. An explicit 'custom' row
+    # may have gone to another endpoint than the session's, so it inherits only
+    # the gateways known to record 'custom' for their own traffic.
+    if s and s != 'custom' and (not u or s in SESSION_GATEWAYS):
+        return s
+    if url:
+        try:
+            parts = urlsplit(url if '://' in url else '//' + url)
+            host, port, scheme = (parts.hostname or ''), parts.port, parts.scheme
+        except ValueError:
+            host, port, scheme = '', None, ''
+        for domain, provider in GATEWAY_HOSTS:
+            if _host_matches(host, domain):
+                return provider
+        if scheme == 'agy' or (port == ANTIGRAVITY_GATEWAY_PORT and pool_model):
             return 'antigravity-oauth'
     return u or s or 'custom'
 
@@ -119,9 +134,14 @@ def reference_price(provider: str, model: str):
     """Use Hermes's bundled official rate snapshots only; never fetch on summary reads.
 
     Values are a base-tier reference, NOT the user's route's billing tariff.
-    Unknown aliases are intentionally not guessed.
+    Unknown aliases are intentionally not guessed. The lookup is a private
+    Hermes helper: when it is missing or renamed this tier is skipped (None)
+    instead of failing the whole summary.
     """
-    from agent.usage_pricing import BillingRoute, _lookup_official_docs_pricing
+    try:
+        from agent.usage_pricing import BillingRoute, _lookup_official_docs_pricing
+    except Exception:  # noqa: BLE001 - no runtime reference tier
+        return None
     known = {'openai', 'anthropic', 'google', 'deepseek', 'xai', 'xiaomi'}
     owner = {'openai-codex': 'openai', 'xai-oauth': 'xai'}.get(provider, provider)
     if '/' in model:
@@ -134,7 +154,10 @@ def reference_price(provider: str, model: str):
         owner = 'anthropic'
     elif model.startswith('gemini-'):
         owner = 'google'
-    return _lookup_official_docs_pricing(BillingRoute(owner, model))
+    try:
+        return _lookup_official_docs_pricing(BillingRoute(owner, model))
+    except Exception:  # noqa: BLE001 - a reference failure is not a priced model
+        return None
 
 
 def api_value(row, entry):

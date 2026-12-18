@@ -248,5 +248,78 @@ class PricingTests(unittest.TestCase):
         self.assertIsNone(usage_core.api_value(row, entry))
         self.assertIsNone(usage_core.api_value(row, None))
 
+
+class ProviderInferenceTests(unittest.TestCase):
+    def test_model_name_alone_never_assigns_the_antigravity_pool(self):
+        from usage_core import canonical_provider as provider
+        # Recorded session providers win over model-name guesses.
+        self.assertEqual(provider('', 'anthropic', 'https://api.anthropic.com', 'claude-sonnet-4-5'), 'anthropic')
+        self.assertEqual(provider('', 'gemini', '', 'gemini-2.5-flash'), 'gemini')
+        # An explicit custom row may have used another endpoint than its session.
+        self.assertEqual(provider('custom', 'anthropic', '', 'claude-opus-4-6'), 'custom')
+        self.assertEqual(provider('custom', 'aistudio2api', '', 'gemini-4-argon-search'), 'custom')
+        self.assertEqual(provider('custom', 'river', '', 'm'), 'river')
+        # A generic self-hosted proxy serving pool-like models stays generic.
+        self.assertEqual(provider('custom', 'custom', 'http://localhost:4000/v1', 'gemini-2.5-pro'), 'custom')
+        self.assertEqual(provider('custom', '', '', 'claude-opus-4-6'), 'custom')
+
+    def test_pool_and_gateways_still_resolve_from_recorded_evidence(self):
+        from usage_core import canonical_provider as provider
+        for row in [('agy-gw', '', '', 'qwen3'), ('', 'agy-gw', '', 'gemini-3.8-flash'),
+                    ('custom', '', 'http://127.0.0.1:18080/v1', 'gemini-3.8-flash'),
+                    ('custom', '', 'agy://pool', 'anything')]:
+            self.assertEqual(provider(*row), 'antigravity-oauth', row)
+        self.assertEqual(provider('', 'agy-gw', '', 'qwen3'), 'agy-gw')
+        self.assertEqual(provider('custom', '', 'http://127.0.0.1:18080/v1', 'qwen3'), 'custom')
+        self.assertEqual(provider('custom', '', 'https://api.deploy.com/v1', 'm'), 'thehive')
+        self.assertEqual(provider('custom', '', 'https://chatgpt.com/backend-api', 'm'), 'openai-codex')
+        self.assertEqual(provider('nous', 'openrouter', '', 'm'), 'nous')
+        self.assertEqual(provider('', '', '', ''), 'custom')
+
+    def test_gateway_hosts_match_whole_domains_not_substrings(self):
+        from usage_core import canonical_provider as provider
+        for url in ['https://notdeploy.com/v1', 'https://deliver.ai/v1', 'http://10.0.0.5/v1?port=18080',
+                    'https://chatgpt.com.example.net/v1']:
+            self.assertEqual(provider('custom', '', url, 'm'), 'custom', url)
+
+
+class ReferencePriceTests(unittest.TestCase):
+    def setUp(self):
+        import usage_core
+        usage_core.reference_price.cache_clear()
+        self.addCleanup(usage_core.reference_price.cache_clear)
+
+    def test_missing_or_changed_runtime_skips_the_reference_tier_only(self):
+        import types
+        from unittest.mock import patch
+        import usage_core
+        with patch.dict(sys.modules, {'agent': None, 'agent.usage_pricing': None}):
+            self.assertIsNone(usage_core.reference_price('anthropic', 'claude-opus-4-6'))
+        usage_core.reference_price.cache_clear()
+        renamed = types.ModuleType('agent.usage_pricing')  # private helper renamed upstream
+        with patch.dict(sys.modules, {'agent': types.ModuleType('agent'), 'agent.usage_pricing': renamed}):
+            self.assertIsNone(usage_core.reference_price('anthropic', 'claude-opus-4-6'))
+        usage_core.reference_price.cache_clear()
+        failing = types.ModuleType('agent.usage_pricing')
+        failing.BillingRoute = lambda owner, model: (owner, model)
+        def boom(route):
+            raise RuntimeError('lookup failed')
+        failing._lookup_official_docs_pricing = boom
+        with patch.dict(sys.modules, {'agent': types.ModuleType('agent'), 'agent.usage_pricing': failing}):
+            self.assertIsNone(usage_core.reference_price('anthropic', 'claude-opus-4-6'))
+
+    def test_summary_survives_without_the_hermes_runtime(self):
+        from unittest.mock import patch
+        from test_price_snapshot import write_usage
+        from usage_core import build_summary
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(sys.modules, {'agent': None, 'agent.usage_pricing': None}):
+            home = Path(tmp)
+            write_usage(home)
+            result = build_summary(home, 7, now=1000010, price_lookup=lambda p, m: None)
+            self.assertEqual(result['status'], 'ok')
+            self.assertEqual(len(result['models']), 4)
+            self.assertTrue(all(m['api_value_usd'] is None for m in result['models']))
+
 if __name__ == '__main__':
     unittest.main()

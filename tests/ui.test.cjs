@@ -175,8 +175,27 @@ test('both surfaces preserve known zero versus unknown money and label partial A
       assert.match(text(ui), /API 환산 부분 합계/); assert.match(text(ui), /가격 적용 1 \/ 2/);
       assert.match(text(ui), /적중률 0%/); assert.match(text(ui), /잔여 미확인/);
       assert.doesNotMatch(text(ui), /fixture-snapshot|test-v1/);
-      assert.match(text(ui), /평균 미확인 tokens\/s/);
+      const speedCell = cells.find(c => c.includes('속도 측정 없음'));
+      assert.equal(speedCell, '속도 측정 없음', 'unmeasured speed is not presented as a number');
     } finally { await ui.close(); }
+  }
+});
+
+test('both surfaces label a speed borrowed from another route of the same model', async () => {
+  for (const surface of ['desktop', 'dashboard']) {
+    const s = summary(); s.models[0] = { ...s.models[0], timing_scope: 'model_reference' };
+    const d = surface === 'desktop' ? loadDesktop(async p => p.includes('/summary') ? s : accounts()) : loadDashboard(async p => p.includes('/summary') ? s : accounts());
+    const ui = await mount(d.Page, surface === 'desktop');
+    try {
+      assert.match(text(ui), /평균 2 tokens\/s/);
+      assert.match(text(ui), /참고값: 같은 모델의 다른 경로 측정/);
+    } finally { await ui.close(); }
+  }
+  for (const surface of ['desktop', 'dashboard']) {
+    const d = surface === 'desktop' ? loadDesktop(async p => p.includes('/summary') ? summary() : accounts()) : loadDashboard(async p => p.includes('/summary') ? summary() : accounts());
+    const ui = await mount(d.Page, surface === 'desktop');
+    try { assert.doesNotMatch(text(ui), /참고값/, 'a direct measurement carries no reference label'); }
+    finally { await ui.close(); }
   }
 });
 
