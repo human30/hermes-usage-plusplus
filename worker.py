@@ -40,7 +40,7 @@ def summary(home, days):
     result['pricing'] = pricing
     from telemetry import read_timing
     try:
-        timings = read_timing(home, now-days*86400)
+        timings = read_timing(home, now-days*86400, warnings=result['warnings'])
         # Same model measured on other routes: an explicitly labelled reference only.
         # No provider-wide or global averages, and no invented defaults: an
         # unmeasured model keeps avg_tps/avg_latency_s = None.
