@@ -1,6 +1,8 @@
 """Thin gateway bridge. Heavy imports, SQL and HTTP run in killable child processes."""
 from __future__ import annotations
+from concurrent.futures import Future, TimeoutError
 import json
+import math
 import os
 import subprocess
 import tempfile
@@ -16,7 +18,7 @@ class SnapshotCache:
         self._guard = threading.Lock()
         self._slots = threading.BoundedSemaphore(2)
         self._values = {}
-        self._busy = set()
+        self._busy = {}
 
     def _failure(self, key, reason):
         prior = self._values.get(key)
@@ -29,12 +31,24 @@ class SnapshotCache:
             cached = self._values.get(key)
             if cached and time.monotonic() - cached[0] < ttl:
                 return cached[1]
-            if key in self._busy or not self._slots.acquire(blocking=False):
-                return self._failure(key, '다른 조회가 진행 중입니다. 잠시 후 다시 확인하세요.')
-            self._busy.add(key)
+            pending = self._busy.get(key)
+            if pending is None:
+                if not self._slots.acquire(blocking=False):
+                    return self._failure(key, '다른 조회가 진행 중입니다. 잠시 후 다시 확인하세요.')
+                self._busy[key] = shared = Future()
+        if pending is not None:
+            # Concurrent tabs may request the same snapshot before the first load
+            # has a cached value. Join that worker without holding the cache lock.
+            try:
+                return pending.result(timeout=31)
+            except TimeoutError:
+                with self._guard:
+                    return self._failure(key, '다른 조회의 응답 대기 시간을 초과했습니다.')
         try:
             try:
                 result = loader()
+                if not isinstance(result, dict):
+                    result = error_result('잘못된 조회 응답')
             except Exception:
                 result = error_result('조회 실패')
             with self._guard:
@@ -42,18 +56,20 @@ class SnapshotCache:
                     if len(self._values) >= 32 and key not in self._values:
                         self._values.pop(next(iter(self._values)))
                     self._values[key] = (time.monotonic(), result)
-                    return result
-                return self._failure(key, result.get('error') or '조회 실패')
+                else:
+                    result = self._failure(key, result.get('error') or '조회 실패')
+            shared.set_result(result)
+            return result
         finally:
             with self._guard:
-                self._busy.discard(key)
-            self._slots.release()
+                del self._busy[key]
+                self._slots.release()
 
 
 CACHE = SnapshotCache()
 
 
-def fetch_snapshot(kind, days=30):
+def fetch_snapshot(kind, days=30, *, refresh=False):
     import sys
     import hermes_constants
     from tools.environments.local import served_profile_child_env
@@ -62,18 +78,27 @@ def fetch_snapshot(kind, days=30):
         return error_result('지원하지 않는 조회')
     key = (str(home.resolve()), kind, days if kind=='summary' else 0)
     def load():
-        env = served_profile_child_env(target_home=home, inherit_credentials=True)
+        env = served_profile_child_env(target_home=home, inherit_credentials=kind == 'accounts')
+        env['PYTHONDONTWRITEBYTECODE'] = '1'
         env['HERMES_HOME'] = str(home)
         env['PYTHONPATH'] = os.pathsep.join(dict.fromkeys([str(Path(hermes_constants.__file__).resolve().parent), *[p for p in sys.path if p]]))
         env['PYTHONIOENCODING'] = 'utf-8'
         command = [sys.executable, str(Path(__file__).with_name('worker.py')), kind,
                    '--home', str(home), '--days', str(days)]
         return run_child(command, timeout=30, env=env, scratch=home/'cache'/'scratch')
-    return CACHE.get(key, load, ttl=300 if kind=='accounts' else 60)
+    ttl = 300 if kind == 'accounts' else 60
+    return CACHE.get(key, load, ttl=0 if refresh else ttl)
 
 
 def error_result(reason):
     return dict(status='error', fetched_at=time.time(), error=reason, warnings=[reason])
+
+
+def _finite_number(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError('nonfinite worker response')
+    return value
 
 
 def run_child(command, *, timeout: float=30, env=None, scratch=None):
@@ -103,12 +128,12 @@ def run_child(command, *, timeout: float=30, env=None, scratch=None):
                 return error_result('조회 시간 제한 초과: 작업 프로세스를 종료했습니다.')
             if proc.returncode:
                 return error_result('조회 작업 실패: gateway는 계속 실행됩니다.')
-            if output.tell() > MAX_RESPONSE_BYTES:
+            if os.fstat(output.fileno()).st_size > MAX_RESPONSE_BYTES:
                 return error_result('조회 결과 크기 제한 초과')
             output.seek(0)
-            result = json.load(output)
+            result = json.load(output, parse_float=_finite_number, parse_constant=_finite_number)
             if not isinstance(result, dict) or result.get('status') not in {'ok','error','stale'}:
                 return error_result('잘못된 조회 응답')
             return result
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError, RecursionError):
         return error_result('조회 프로세스를 실행하거나 응답을 읽을 수 없습니다.')

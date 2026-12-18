@@ -9,18 +9,22 @@ import time
 from functools import partial
 from pathlib import Path
 
-PRICING_NOTICE = '가격표는 매일 자동 갱신합니다. 단가 미확인 모델은 환산 합계에서 제외합니다.'
+PRICING_NOTICE = '가격표는 예약 작업이 설정된 환경에서 매일 갱신합니다. 단가 미확인 모델은 환산 합계에서 제외합니다.'
 
 
-def _bind(home):
+def _bind(home, *, credentials):
     from hermes_constants import set_hermes_home_override
     set_hermes_home_override(home)
+    if not credentials:
+        return
     from agent.secret_scope import build_profile_secret_scope, set_secret_scope
     set_secret_scope(build_profile_secret_scope(home), profile_home=str(home))
 
 
 def summary(home, days):
     from usage_core import build_summary, reference_price
+    now = time.time()
+    days = max(1, min(365, int(days)))
     native_lookup = None
     try:
         from pricing_catalog import PriceSnapshot
@@ -32,11 +36,11 @@ def summary(home, days):
     except ImportError:
         lookup = reference_price
         pricing = {'status':'unavailable', 'reason':'가격 자동 갱신 모듈이 없습니다.'}
-    result = build_summary(home, days, price_lookup=lookup, native_price_lookup=native_lookup)
+    result = build_summary(home, days, now=now, price_lookup=lookup, native_price_lookup=native_lookup)
     result['pricing'] = pricing
     from telemetry import read_timing
     try:
-        timings = read_timing(home, time.time()-days*86400)
+        timings = read_timing(home, now-days*86400)
         # Same model measured on other routes: an explicitly labelled reference only.
         # No provider-wide or global averages, and no invented defaults: an
         # unmeasured model keeps avg_tps/avg_latency_s = None.
@@ -98,7 +102,7 @@ def main():
     args=parser.parse_args()
     from hermes_constants import get_hermes_home
     home=args.home or Path(get_hermes_home())
-    _bind(home)
+    _bind(home, credentials=args.kind == 'accounts')
     if args.kind=='summary': return summary(home,max(1,min(365,args.days)))
     if args.kind=='accounts': return accounts(home)
     from pricing_catalog import refresh_prices, status

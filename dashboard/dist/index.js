@@ -4,6 +4,14 @@ const SDK = window.__HERMES_PLUGIN_SDK__;
 const { React } = SDK;
 // Kept dependency-free and mirrored in the dashboard IIFE; parity is tested.
 const h = React.createElement;
+function resourcePath(path, refresh) {
+  return refresh ? path + (path.includes('?') ? '&' : '?') + 'refresh=true' : path;
+}
+function checkedSnapshot(data) {
+  if (data?.status === 'error') throw new Error(String(data.error || '조회할 수 없습니다.'));
+  if (!data || !['ok', 'stale'].includes(data.status)) throw new Error('잘못된 조회 응답입니다.');
+  return data;
+}
 const finite = v => typeof v === 'number' && Number.isFinite(v);
 const numberFormat = new Intl.NumberFormat('ko-KR', { maximumFractionDigits: 2 });
 const moneyFormat = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 });
@@ -15,11 +23,11 @@ const speedCell = m => !finite(m.avg_tps) ? ['속도 측정 없음'] : [`평균 
   m.timing_scope === 'mixed_reference' ? h('p', { className: 'usage-plus-muted' }, '참고값 · 여러 경로가 섞인 측정') :
   m.timing_scope === 'model_reference' ? h('p', { className: 'usage-plus-muted' }, '참고값: 같은 모델의 다른 경로 측정') : null];
 const priceBasis = b => ({ route: '제공자 공식 카탈로그', provider_reference: '제공자 API 참조',
-  native_reference: '모델 공식 API' })[b] || '단가 미확인';
+  multiple: '변형별 단가 합산', native_reference: '모델 공식 API' })[b] || '단가 미확인';
 // One row per provider+model: every billing mode of that model is shown, never split apart.
 const billingLabel = m => {
   const modes = (Array.isArray(m?.billing_modes) ? m.billing_modes : String(m?.billing_mode || '').split(','))
-    .filter(v => typeof v === 'string' && v.trim()).map(v => v.trim()).slice(0, 8);
+    .filter(v => typeof v === 'string' && v.trim()).map(v => v.trim());
   return modes.length ? modes.join(' · ') : '결제 방식 미확인';
 };
 const date = v => {
@@ -111,7 +119,7 @@ function QueryStatus({ title, query }) {
   return h('div', { role: failed ? 'alert' : 'status', 'aria-live': 'polite', className: `usage-plus-status${failed || stale ? ' usage-plus-warning' : ''}` },
     `${title}: `,
     query.isLoading ? '불러오는 중…' : failed ? '조회 오류' : query.isFetching ? '새로고침 중…' : '오래된 데이터',
-    failed ? ` · ${String(data?.error || query.error?.message || '조회할 수 없습니다.')}` : '',
+    failed || (stale && data.error) ? ` · ${String(query.error?.message || data?.error || '조회할 수 없습니다.')}` : '',
     (failed || stale) && data ? ' · 마지막 데이터 표시 (오래된 데이터일 수 있음)' : '');
 }
 function AccountCards({ data }) {
@@ -154,7 +162,7 @@ function modelTotal(rows) {
   }
   const priced = rows.filter(row => finite(row.api_value_usd));
   total.api_value_usd = priced.length ? priced.reduce((n, row) => n + row.api_value_usd, 0) : null;
-  total.partial = priced.length > 0 && priced.length < rows.length;
+  total.api_value_partial = priced.length > 0 && (priced.length < rows.length || priced.some(row => row.api_value_partial));
   const observed = total.cache_read_tokens > 0 || total.cache_write_tokens > 0;
   total.cache_hit_pct = observed && total.prompt_tokens > 0 ? 100 * total.cache_read_tokens / total.prompt_tokens : null;
   return total;
@@ -171,7 +179,7 @@ function UsageRow({ m, heading, detail, combined }) {
     h('td', null, `입력 ${number(m.input_tokens)}`, h('p', null, `출력 ${number(m.output_tokens)}`), h('p', null, `reasoning ${number(m.reasoning_tokens)}`)),
     h('td', null, `캐시 읽기 ${number(m.cache_read_tokens)}`, h('p', null, `캐시 쓰기 ${number(m.cache_write_tokens)}`), h('p', null, `prompt ${number(m.prompt_tokens)}`),
       h('p', null, `적중률 ${finite(m.cache_hit_pct) ? number(m.cache_hit_pct) + '%' : '미보고 / 미확인'}`)),
-    h('td', null, h('p', null, `실제 청구 ${money(m.actual_cost_usd)}`), h('p', null, `API 환산${m.partial ? ' 부분 합계' : ''} ${money(m.api_value_usd)}`),
+    h('td', null, h('p', null, `실제 청구 ${money(m.actual_cost_usd)}`), h('p', null, `API 환산${m.api_value_partial ? ' 부분 합계' : ''} ${money(m.api_value_usd)}`),
       h('p', { className: 'usage-plus-muted' }, `추정 비용 (실제 청구 아님) ${money(m.estimated_cost_usd)}`),
       !combined ? h('p', { className: 'usage-plus-muted' }, `단가 기준 ${priceBasis(m.pricing_basis)}${m.pricing_provider ? ` · ${m.pricing_provider}/${m.pricing_model}` : ''}`) : null),
     combined ? h('td', null, '제공자별로 표시') : h('td', null, ...speedCell(m)));
@@ -189,7 +197,7 @@ function ModelRows({ group }) {
     open && providers.map(row => h(UsageRow, { key: row.provider, m: row, detail: true, heading: row.provider || '미확인' })));
 }
 
-function ModelTable({ groups }) {
+const ModelTable = React.memo(function ModelTable({ groups }) {
   const headers = ['모델 / 제공자', '호출 / 세션', '입력·출력 tokens', '캐시 / prompt tokens', '금액 (USD)', '요청 속도 / 시간'];
   return h('section', { className: 'usage-plus-section', 'aria-label': '모델별 사용량' }, h('h2', null, '모델별 사용량'),
     h('div', { className: 'usage-plus-table-scroll', tabIndex: 0, role: 'region', 'aria-label': '모델 표 가로 스크롤' },
@@ -198,22 +206,23 @@ function ModelTable({ groups }) {
         h('thead', null, h('tr', null, ...headers.map(v => h('th', { key: v, scope: 'col' }, v)))),
         h('tbody', null, groups.map(group => h(ModelRows, { key: group.key, group }))))),
     !groups.length ? h('p', null, '선택한 기간에 표시할 모델이 없습니다.') : null);
-}
+});
 function PricingStatus({ data, groups }) {
   if (!data) return null;
-  const unpriced = groups.filter(g => g.providers.some(m => !finite(m.api_value_usd)));
+  const incomplete = m => !finite(m.api_value_usd) || m.api_value_partial;
+  const unpriced = groups.filter(g => g.providers.some(incomplete));
   const show = unpriced.slice(0, 8).map(g => {
-    const missing = g.providers.filter(m => !finite(m.api_value_usd)).map(m => m.provider || '제공자 미확인');
+    const missing = g.providers.filter(incomplete).map(m => m.provider || '제공자 미확인');
     return `${missing.join(' · ')}/${g.total.model}`;
   }).join(', ');
   return h('section', { className: 'usage-plus-section', 'aria-label': '공식 가격 자동 갱신' },
     h('h2', null, '공식 가격 자동 갱신'),
-    h('p', null, `일일 갱신 · 저장 가격 ${number(data.price_count)}개 · ${data.stale ? '가격 오래됨 / 미확인' : '가격 최신'}`),
+    h('p', null, `저장 가격 ${number(data.price_count)}개 · ${data.stale || !data.price_count ? '가격 오래됨 / 미확인' : '가격 최신'}`),
     h('p', { className: unpriced.length ? 'usage-plus-warning' : 'usage-plus-muted' },
-      unpriced.length ? `가격 미확인 모델 ${number(unpriced.length)}개: ${show}${unpriced.length > 8 ? ` 외 ${number(unpriced.length - 8)}개` : ''}`
+      !groups.length ? '가격을 대조할 모델이 없습니다.' : unpriced.length ? `가격 미확인 모델 ${number(unpriced.length)}개: ${show}${unpriced.length > 8 ? ` 외 ${number(unpriced.length - 8)}개` : ''}`
         : `가격 표기 완료 · 이 화면의 모델 ${number(groups.length)}개 모두 공식 단가가 있습니다.`),
     ...Object.entries(data.sources || {}).map(([name, info]) => h('p', { key: name, className: info.status !== 'ok' || info.stale ? 'usage-plus-warning' : 'usage-plus-muted' },
-      `${name}: ${info.status === 'ok' ? '정상' : '갱신 실패 — 마지막 정상 단가 유지'} · ${number(info.count)}개 · 마지막 정상 확인 ${date(info.checked_at)}${info.stale ? ' · 가격 오래됨' : ''}`)),
+      `${name}: ${info.status === 'ok' ? '정상' : info.count ? '갱신 실패 — 마지막 정상 단가 유지' : '갱신 실패 — 저장 단가 없음'} · ${number(info.count)}개 · 마지막 정상 확인 ${date(info.checked_at)}${info.stale ? ' · 가격 오래됨' : ''}`)),
     data.notice ? h('p', { className: 'usage-plus-muted' }, String(data.notice)) : null);
 }
 function UsageNotes({ days, summary, accounts }) {
@@ -244,7 +253,7 @@ function UsageView({ days, setDays, summary, accounts, refresh }) {
     t ? h('div', { className: 'usage-plus-grid usage-plus-metrics' },
       h('article', { className: 'usage-plus-metric' }, h('h2', null, 'API 호출'), h('strong', null, number(t.api_calls)), h('p', null, `입력 (캐시 제외) ${number(t.input_tokens)} · 출력 ${number(t.output_tokens)}`), h('p', null, `prompt ${number(t.prompt_tokens)} · 캐시 읽기 ${number(t.cache_read_tokens)}`)),
       h('article', { className: 'usage-plus-metric' }, h('h2', null, `API 환산 ${complete < count ? '부분 합계' : '합계'}`), h('strong', null, money(t.api_value_usd)), h('p', null, `가격 적용 ${number(complete)} / ${number(count)} ${t.unique_models == null ? '모델·제공자 조합' : '모델'}`))) : null,
-    h(AccountCards, { data: accounts.data }), h(ModelTable, { groups }),
+    h(AccountCards, { data: accounts.data }), summary.data ? h(ModelTable, { groups }) : null,
     h(PricingStatus, { data: summary.data?.pricing, groups }),
     h(UsageNotes, { days, summary: summary.data, accounts: accounts.data }));
 }
@@ -258,17 +267,25 @@ function usePolling(path, interval) {
     let active = true;
     let inFlight = false;
     let controller;
-    async function load() {
+    let deadline;
+    async function load(refresh = false) {
       if (!active || inFlight) return;
       inFlight = true;
       controller = new AbortController();
       setState(old => ({ path, data: old.path === path ? old.data : undefined, error: null, isLoading: old.path !== path || !old.data, isFetching: true }));
       try {
-        const data = await SDK.fetchJSON('/api/plugins/usage-plus' + path, { signal: controller.signal });
+        const timeout = new Promise((_, reject) => {
+          deadline = setTimeout(() => {
+            reject(new Error('조회 시간이 초과되었습니다. 다시 시도하세요.'));
+            controller.abort();
+          }, 45000);
+        });
+        const request = SDK.fetchJSON('/api/plugins/usage-plus' + resourcePath(path, refresh), { signal: controller.signal });
+        const data = checkedSnapshot(await Promise.race([request, timeout]));
         if (active && !controller.signal.aborted) setState({ path, data, error: null, isLoading: false, isFetching: false });
       } catch (error) {
-        if (active && !controller.signal.aborted) setState(old => ({ ...old, error, isLoading: false, isFetching: false }));
-      } finally { inFlight = false; }
+        if (active) setState(old => ({ ...old, error, isLoading: false, isFetching: false }));
+      } finally { clearTimeout(deadline); inFlight = false; }
     }
     loader.current = load;
     void load();
@@ -276,11 +293,12 @@ function usePolling(path, interval) {
     return () => {
       active = false;
       clearInterval(timer);
+      clearTimeout(deadline);
       controller?.abort();
       if (loader.current === load) loader.current = null;
     };
   }, [path, interval]);
-  const refetch = React.useCallback(() => loader.current?.(), []);
+  const refetch = React.useCallback(() => loader.current?.(true), []);
   const current = state.path === path ? state : { data: undefined, error: null, isLoading: true, isFetching: true };
   return { ...current, refetch };
 }

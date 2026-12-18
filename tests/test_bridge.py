@@ -42,6 +42,54 @@ class IsolationTests(unittest.TestCase):
         finally:
             cache._slots.release(); cache._slots.release()
 
+    def test_concurrent_cold_reads_share_one_result_and_no_cache_slot_leaks(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        from unittest.mock import patch
+        import bridge
+        cache = bridge.SnapshotCache()
+        started, joined = threading.Event(), threading.Event()
+        calls = []
+        def load():
+            calls.append(1)
+            started.set()
+            if not joined.wait(2):
+                raise RuntimeError('second reader never joined')
+            return {'status': 'ok', 'models': ['shared']}
+        class Shared(bridge.Future):
+            def result(self, timeout=None):
+                joined.set()
+                return super().result(timeout)
+        with patch.object(bridge, 'Future', Shared), ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(cache.get, 'key', load)
+            self.assertTrue(started.wait(2))
+            second = pool.submit(cache.get, 'key', load)
+            self.assertEqual(first.result(3), {'status': 'ok', 'models': ['shared']})
+            self.assertEqual(second.result(3), first.result())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(cache.get('key', lambda: None, ttl=0)['status'], 'stale')
+
+    def test_nonfinite_or_invalid_child_json_never_reaches_the_gateway(self):
+        import tempfile
+        import bridge
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in ('{"status":"ok","balance":NaN}', '{"status":"ok","rate":1e999}', '{"status":[]}'):
+                value = bridge.run_child([sys.executable, '-c', f'print({bad!r})'], scratch=tmp)
+                self.assertEqual(value['status'], 'error')
+
+    def test_manual_refresh_skips_ttl_and_keeps_last_success_on_failure(self):
+        import bridge
+        from unittest.mock import patch
+        with patch.object(bridge, 'CACHE', bridge.SnapshotCache()), patch.object(
+                bridge, 'run_child', side_effect=[{'status': 'ok', 'n': 1}, {'status': 'ok', 'n': 2},
+                                                  bridge.error_result('timeout')]) as run:
+            self.assertEqual(bridge.fetch_snapshot('summary')['n'], 1)
+            self.assertEqual(bridge.fetch_snapshot('summary')['n'], 1)
+            self.assertEqual(bridge.fetch_snapshot('summary', refresh=True)['n'], 2)
+            failed = bridge.fetch_snapshot('summary', refresh=True)
+            self.assertEqual((failed['status'], failed['n']), ('stale', 2))
+            self.assertEqual(run.call_count, 3)
+
     def test_child_inherits_runtime_import_paths(self):
         import bridge
         from unittest.mock import patch
