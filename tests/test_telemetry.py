@@ -184,6 +184,22 @@ class TimingRouteTests(unittest.TestCase):
                 self.assertEqual(row['timing_scope'], 'mixed_reference')
                 self.assertEqual(row['avg_tps'], 50)
 
+    def test_timing_counts_each_request_once_across_matching_billing_rows(self):
+        from test_core import write_routes
+        from telemetry import save_record, read_timing
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            route = 'https://api.example/v1'
+            write_routes(home, [('s', 'google', route)], [
+                ('s', 'gemini-3.8-flash', 'custom', 1, route),
+                ('s', 'gemini-3.8-flash', 'custom', 1, 'https://API.example/v1/')])
+            for index in range(2):
+                save_record(home, ('s', str(index), 'custom', 'gemini-3.8-flash', 1000000, 2, 100))
+            timing = read_timing(home, 999999)[('google', 'gemini-3.8-flash')]
+            self.assertEqual(timing['timing_samples'], 2)
+            self.assertEqual(timing['sum_out'], 200)
+            self.assertEqual(read_timing(home, 1000001), {})
+
     def test_timing_follows_the_usage_row_route_not_the_session_pool(self):
         import sqlite3
         from telemetry import make_record, save_record, read_timing

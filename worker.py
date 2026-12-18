@@ -35,7 +35,6 @@ def summary(home, days):
     result = build_summary(home, days, price_lookup=lookup, native_price_lookup=native_lookup)
     result['pricing'] = pricing
     from telemetry import read_timing
-    from usage_core import canonical_model
     try:
         timings = read_timing(home, time.time()-days*86400)
         # Same model measured on other routes: an explicitly labelled reference only.
@@ -44,7 +43,7 @@ def summary(home, days):
         by_model = {}
         for (provider, mod), data in timings.items():
             if data.get('timing_samples', 0) > 0 and data.get('sum_dur', 0) > 0:
-                agg = by_model.setdefault(canonical_model(mod).casefold(), {'sum_out': 0.0, 'sum_dur': 0.0, 'samples': 0})
+                agg = by_model.setdefault(mod, {'sum_out': 0.0, 'sum_dur': 0.0, 'samples': 0})
                 agg['sum_out'] += data['sum_out']
                 agg['sum_dur'] += data['sum_dur']
                 agg['samples'] += data['timing_samples']
@@ -53,11 +52,10 @@ def summary(home, days):
 
         for row in result['models']:
             prov = row['provider']
-            mod = row['model'].casefold()
-            c_mod = canonical_model(row['model']).casefold()
-            timing = timings.get((prov, mod)) or timings.get((prov, c_mod))
+            mod = row['model_key']
+            timing = timings.get((prov, mod))
             if not timing:
-                cand = by_model.get(c_mod)
+                cand = by_model.get(mod)
                 if cand:
                     timing = {
                         'avg_tps': cand['sum_out'] / cand['sum_dur'],

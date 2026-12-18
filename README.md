@@ -22,7 +22,7 @@ Hermes용 사용량·계정 한도 플러그인. 코어 수정 없이 웹 Dashbo
 **Hermes Desktop → Capabilities → Plugins → Install from Git**에 아래 주소를 붙여 넣으세요.
 
 ```text
-https://github.com/human30/hermes-usage-plus.git
+https://github.com/human30/hermes-usage-plusplus.git
 ```
 
 이 저장소는 **Agent + Desktop 통합 패키지**입니다. 별도 빌드나 파일 복사가 필요하지 않습니다. Windows Hermes Desktop v0.22.2에서 화면과 실제 backend 조회를 확인했습니다.
@@ -36,12 +36,12 @@ https://github.com/human30/hermes-usage-plus.git
 
 > **중요:** 바깥 Usage+ 카드의 스위치가 ON이어도 상세 화면의 Desktop 스위치는 OFF일 수 있습니다. 메뉴가 안 보일 때는 재설치보다 **`Desktop: Usage+`**부터 확인하세요. 두 스위치는 서로 다른 실행 부분을 제어합니다.
 
-### 공개 저장소 접근
+### 저장소 접근 확인
 
-이 저장소는 **공개**이며, 소스 다운로드와 Install from Git에 GitHub 로그인이나 개인 접근 토큰이 필요하지 않습니다. 터미널에서 접근 여부를 확인하려면:
+터미널에서 다음 명령으로 저장소 접근 여부를 확인할 수 있습니다.
 
 ```powershell
-git ls-remote https://github.com/human30/hermes-usage-plus.git HEAD
+git ls-remote https://github.com/human30/hermes-usage-plusplus.git HEAD
 ```
 
 명령이 commit SHA를 반환하면 저장소에 접근할 수 있습니다. 원격 backend를 사용한다면 Desktop 기기와 Agent 서버가 각각 GitHub에 연결될 수 있어야 합니다. 서비스별 계정 한도 조회에 필요한 Hermes의 기존 서비스 인증은 저장소 다운로드 인증과 별개이며, 토큰을 저장소 URL이나 채팅에 붙여 넣지 마세요.
@@ -59,7 +59,7 @@ git ls-remote https://github.com/human30/hermes-usage-plus.git HEAD
 Hermes가 설치된 서버의 터미널에서 실행합니다. 이 명령만으로 다른 기기의 Desktop UI까지 설치되지는 않습니다.
 
 ```powershell
-hermes plugins install https://github.com/human30/hermes-usage-plus.git --enable
+hermes plugins install https://github.com/human30/hermes-usage-plusplus.git --enable
 hermes plugins doctor usage-plus
 ```
 

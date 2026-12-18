@@ -319,6 +319,14 @@ class ProviderInferenceTests(unittest.TestCase):
         self.assertEqual(provider('nous', 'openrouter', '', 'm'), 'nous')
         self.assertEqual(provider('', '', '', ''), 'custom')
 
+    def test_route_identity_keeps_case_sensitive_paths_and_query_values(self):
+        from usage_core import canonical_provider
+        base = 'https://API.example/TeamA/v1?tenant=Foo'
+        resolve = lambda route: canonical_provider('custom', 'anthropic', base, 'claude-opus-4-6', route)
+        self.assertEqual(resolve('HTTPS://api.example/TeamA/v1/?tenant=Foo'), 'anthropic')
+        self.assertEqual(resolve('https://api.example/teama/v1?tenant=Foo'), 'custom')
+        self.assertEqual(resolve('https://api.example/TeamA/v1?tenant=foo'), 'custom')
+
     def test_gateway_hosts_match_whole_domains_not_substrings(self):
         from usage_core import canonical_provider as provider
         for url in ['https://notdeploy.com/v1', 'https://deliver.ai/v1', 'http://10.0.0.5/v1?port=18080',
@@ -345,7 +353,7 @@ class ProfileAggregationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             write_routes(base, [('s', 'nous', ''), ('later', 'custom', '')], [
-                ('s', 'gemini-3.8-flash-high', 'nous', 3, ''),
+                ('s', 'AISTUDIO/gemini-3.8-flash-HIGH', 'nous', 3, ''),
                 ('s', 'Gemini-3.8-flash', 'custom', 4, 'http://localhost:4000/v1'),
                 ('later', 'gemini-3.8-flash\u200b', 'custom', 5, ''),
             ])
@@ -370,6 +378,22 @@ class ProfileAggregationTests(unittest.TestCase):
             self.assertEqual([r['model'] for r in result['models']], ['model-b', 'model-b'])
             self.assertEqual(result['totals']['unique_models'], 2)
             self.assertEqual(result['totals']['api_calls'], 6)
+
+    def test_unreadable_databases_do_not_replace_cached_totals_with_zero(self):
+        from bridge import SnapshotCache
+        from usage_core import build_summary
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            write_routes(home, [('s', 'nous', '')], [('s', 'vendor/m', 'nous', 3, '')])
+            cache = SnapshotCache()
+            def summary():
+                return build_summary(home, 7, now=1000010)
+            self.assertEqual(cache.get('k', summary)['totals']['api_calls'], 3)
+            (home / 'state.db').write_bytes(b'corrupt' * 512)
+            self.assertEqual(summary()['status'], 'error')
+            stale = cache.get('k', summary, ttl=0)
+            self.assertEqual(stale['status'], 'stale')
+            self.assertEqual(stale['totals']['api_calls'], 3)
 
     def test_empty_and_corrupt_profiles_are_isolated(self):
         from usage_core import build_summary

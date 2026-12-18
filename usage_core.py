@@ -5,9 +5,11 @@ import functools
 import re
 import sqlite3
 import time
+from collections import Counter
 from contextlib import closing
 from typing import Any
 from pathlib import Path
+from urllib.parse import urlsplit
 
 QUERY_SECONDS = 3          # one profile database
 SUMMARY_QUERY_SECONDS = 10  # all profiles of one summary
@@ -17,8 +19,8 @@ COUNTERS = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_t
 # (gemini-3.8-flash, -low, -high). Snapshot checkpoints (-1017, -0125, -20241022)
 # and gateway wrappers are also collapsed onto the canonical model ID so
 # identical models are never split into multiple rows.
-GEMINI_EFFORT = re.compile(r'-(?:minimal|none|low|medium|high|xhigh|max|ultra|tiered)$')
-CLAUDE_EFFORT = re.compile(r'-(?:thinking|minimal|none|low|medium|high|xhigh|max|ultra|tiered)$')
+GEMINI_EFFORT = re.compile(r'-(?:minimal|none|low|medium|high|xhigh|max|ultra|tiered)$', re.IGNORECASE)
+CLAUDE_EFFORT = re.compile(r'-(?:thinking|minimal|none|low|medium|high|xhigh|max|ultra|tiered)$', re.IGNORECASE)
 SNAPSHOT_SUFFIX = re.compile(r'-(?:(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])|20\d{6}|20\d{2}-\d{2}-\d{2}|\d{4})$')
 
 
@@ -28,10 +30,9 @@ def canonical_model(model):
     if not isinstance(model, str):
         return model
     name = model.replace('\u200b', '').replace('\ufeff', '').strip()
-    if name.startswith('google-antigravity/'):
-        name = name[19:]
-    elif name.startswith('aistudio/'):
-        name = name[9:]
+    prefix, sep, rest = name.partition('/')
+    if sep and prefix.casefold() in {'google-antigravity', 'aistudio'}:
+        name = rest.strip()
     low = name.lower()
     if 'gemini-' in low:
         for _ in range(3):
@@ -66,16 +67,26 @@ def _host_matches(host: str, domain: str) -> bool:
 
 
 def _route_key(url: str) -> str:
-    return (url or '').strip().lower().rstrip('/')
+    # Only the scheme and host are case-insensitive. Path and query can
+    # distinguish tenants even on the same server.
+    raw = (url or '').strip()
+    if not raw:
+        return ''
+    try:
+        parts = urlsplit(raw if '://' in raw or raw.startswith('//') else '//' + raw)
+    except ValueError:
+        return raw
+    userinfo, sep, host = parts.netloc.rpartition('@')
+    return parts._replace(netloc=userinfo + sep + host.lower(),
+                          path=parts.path.rstrip('/')).geturl()
 
 
 def _route_provider(url: str, pool_model: bool, *, allow_pool: bool = True):
     """Provider identified by a route's host or pool endpoint, or None."""
-    from urllib.parse import urlsplit
     if not url:
         return None
     try:
-        parts = urlsplit(url if '://' in url else '//' + url)
+        parts = urlsplit(url)
         host, port, scheme = (parts.hostname or ''), parts.port, parts.scheme
     except ValueError:
         return None
@@ -112,8 +123,6 @@ def canonical_provider(u_prov: str = '', s_prov: str = '', base_url: str = '', m
     """
     u = (u_prov or '').strip()
     s = (s_prov or '').strip()
-    s_url = _route_key(base_url)
-    r_url = _route_key(row_url)
     m = (model or '').strip().lower()
     pool_model = any(k in m for k in ANTIGRAVITY_MODEL_HINTS)
 
@@ -121,6 +130,8 @@ def canonical_provider(u_prov: str = '', s_prov: str = '', base_url: str = '', m
         return 'antigravity-oauth'
     if u and u != 'custom':
         return u
+    s_url = _route_key(base_url)
+    r_url = _route_key(row_url)
     if not u:
         return _session_provider(s, r_url or s_url, pool_model)
     if r_url:
@@ -213,6 +224,7 @@ def collect_state_homes(home: Path) -> list[Path]:
     """Collect the given home and any peer profile homes containing state.db."""
     target = Path(home).resolve()
     homes = [target] if (target / 'state.db').is_file() else []
+    seen = set(homes)
     base = None
     if target.parent.name == 'profiles':
         base = target.parent.parent
@@ -224,12 +236,14 @@ def collect_state_homes(home: Path) -> list[Path]:
         if prof_dir.is_dir():
             candidates.extend(sorted(p for p in prof_dir.iterdir() if p.is_dir()))
         for c in candidates:
-            if (c / 'state.db').is_file() and c.resolve() not in [h.resolve() for h in homes]:
-                homes.append(c)
+            resolved = c.resolve()
+            if resolved not in seen and (resolved / 'state.db').is_file():
+                homes.append(resolved)
+                seen.add(resolved)
     return homes
 
 
-def _home_groups(db_path: Path, cutoff: float, deadline: float) -> list[dict[str, Any]]:
+def _home_groups(db_path: Path, cutoff: float, deadline: float) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Per provider+model groups of one profile database, unbounded.
 
     Each profile is read on its own connection: no ATTACH (and so no attach
@@ -237,9 +251,10 @@ def _home_groups(db_path: Path, cutoff: float, deadline: float) -> list[dict[str
     usage tables (a fresh, empty profile) simply has no groups.
     """
     with closing(open_readonly(db_path, deadline=deadline)) as con:
+        con.execute("BEGIN")  # Keep both aggregates on the same read snapshot.
         tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {'sessions', 'session_model_usage'} <= tables:
-            return []
+            return [], {}
         con.create_function('canonical_model', 1, canonical_model, deterministic=True)
         con.create_function('group_key', 1, group_key, deterministic=True)
         con.create_function('canonical_provider', 5, canonical_provider, deterministic=True)
@@ -252,15 +267,9 @@ def _home_groups(db_path: Path, cutoff: float, deadline: float) -> list[dict[str
         provider_col = (f"CASE WHEN {verified} THEN 'aistudio2api' "
                         f"ELSE canonical_provider(u.billing_provider, {s_p}, {s_url}, u.model, {u_url}) END")
         sums = ','.join(f'SUM(u.{key}) AS {key}' for key in COUNTERS)
-        # Credit a session once per model even when it switches providers.
-        # Only counts leave each profile database, never session identifiers.
-        sql = f'''WITH usage AS (
-                SELECT u.*, {provider_col} AS resolved_provider,
-                       ROW_NUMBER() OVER (PARTITION BY group_key(u.model), u.session_id) AS session_row
-                FROM session_model_usage u JOIN sessions s ON s.id=u.session_id
-                WHERE s.started_at >= ?
-            )
-            SELECT group_key(u.model) AS group_key, u.resolved_provider AS provider,
+        source = '''FROM session_model_usage u JOIN sessions s ON s.id=u.session_id
+                    WHERE s.started_at >= ?'''
+        sql = f'''SELECT group_key(u.model) AS group_key, {provider_col} AS provider,
                 MAX(CASE WHEN canonical_model(u.model)=u.model THEN u.model END) AS exact_model,
                 MAX(u.model) AS max_model,
                 GROUP_CONCAT(DISTINCT NULLIF(TRIM(u.billing_mode), '')) AS billing_mode,
@@ -269,25 +278,28 @@ def _home_groups(db_path: Path, cutoff: float, deadline: float) -> list[dict[str
                 SUM(CASE WHEN u.task='' THEN u.api_call_count ELSE 0 END) AS main_calls,
                 SUM(CASE WHEN u.task!='' THEN u.api_call_count ELSE 0 END) AS aux_calls,
                 COUNT(DISTINCT u.session_id) AS sessions,
-                SUM(u.session_row=1) AS model_sessions,
                 MIN(CASE WHEN u.cost_status='actual' AND u.actual_cost_usd IS NOT NULL THEN 1 ELSE 0 END) AS actual_ok,
                 SUM(u.actual_cost_usd) AS actual_sum,
                 MIN(CASE WHEN u.cost_status IN ('actual','estimated','included') AND u.estimated_cost_usd IS NOT NULL THEN 1 ELSE 0 END) AS estimated_ok,
                 SUM(u.estimated_cost_usd) AS estimated_sum,
                 SUM(u.input_tokens+u.cache_read_tokens+u.cache_write_tokens+u.output_tokens) AS volume
-            FROM usage u
-            GROUP BY group_key(u.model), u.resolved_provider'''
-        return [dict(row) for row in con.execute(sql, (cutoff,))]
+            {source}
+            GROUP BY group_key(u.model), {provider_col}'''
+        rows = [dict(row) for row in con.execute(sql, (cutoff,))]
+        sessions = {r['group_key']: r['sessions'] for r in rows}
+        if len(sessions) != len(rows):
+            # Only models spanning providers can share sessions between rows.
+            # Count in SQLite without materializing all usage rows or exposing IDs.
+            sessions = dict(con.execute(f'''SELECT group_key(u.model), COUNT(DISTINCT u.session_id)
+                                            {source} GROUP BY group_key(u.model)''', (cutoff,)))
+        return rows, sessions
 
 
-def _merge_groups(groups) -> list[dict[str, Any]]:
+def _merge_groups(groups, sessions) -> list[dict[str, Any]]:
     """Combine per-profile groups into one row per provider+model, largest first."""
     merged: dict[tuple, dict[str, Any]] = {}
-    sessions = {}
     for g in groups:
-        model_key = g['group_key']
-        sessions[model_key] = sessions.get(model_key, 0) + g['model_sessions']
-        key = (model_key, g['provider'])
+        key = (g['group_key'], g['provider'])
         row = merged.get(key)
         if row is None:
             row = merged[key] = dict(provider=g['provider'], exact=None, max_model=None, modes=set(),
@@ -331,16 +343,19 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
     homes = collect_state_homes(home)
     budget = time.monotonic() + SUMMARY_QUERY_SECONDS
     groups, unreadable = [], 0
+    sessions = Counter()
     for h in homes:
         start = time.monotonic()
         if start >= budget:
             unreadable += 1
             continue
         try:
-            groups.extend(_home_groups(h / 'state.db', cutoff, min(budget, start + QUERY_SECONDS)))
+            rows, counts = _home_groups(h / 'state.db', cutoff, min(budget, start + QUERY_SECONDS))
+            groups.extend(rows)
+            sessions.update(counts)
         except sqlite3.Error:  # corrupt, locked, incompatible or over budget: skip this profile only
             unreadable += 1
-    models = _merge_groups(groups)
+    models = _merge_groups(groups, sessions)
     warnings = ['선택 기간에 시작한 세션의 누적값입니다 (모든 로컬 프로필 통합 집계). Hermes 외부 사용은 제외됩니다.',
                 'API 환산액은 실제 청구액이 아닙니다. 캐시 필드가 없는 과거 기록은 0%로 단정하지 않습니다.']
     if unreadable:
@@ -407,5 +422,10 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
                 models.extend(rows)
         warnings.append(f"모델·제공자 조합 {totals['models']:,}개 중 {len(models):,}개를 모델 단위로 표시합니다. 합계는 전체 그룹 기준입니다.")
     totals['displayed_models'] = len(models)
-    return dict(status='ok', fetched_at=now, period_days=days, period_basis='session_started_at',
-                models=models, totals=totals, warnings=warnings)
+    result = dict(status='ok', fetched_at=now, period_days=days, period_basis='session_started_at',
+                  models=models, totals=totals, warnings=warnings)
+    if unreadable and unreadable == len(homes):
+        # Do not replace a usable cached snapshot with a false zero.
+        result.update(status='error', error='읽을 수 있는 사용 기록이 없습니다. 잠시 후 다시 시도하세요.')
+        del result['totals']
+    return result
