@@ -155,6 +155,37 @@ class PriceSnapshotTests(unittest.TestCase):
                 self.assertIsNone(corrupt.lookup_price("nous", "synthetic/model-0"))
                 self.assertEqual(corrupt.status()["price_count"], 0)
 
+    def test_invalid_rates_timestamps_and_models_do_not_abort_summary(self):
+        import pricing_catalog as catalog
+        import worker
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            write_usage(home)
+            valid = write_prices(home)
+            path = home / 'cache/usage-plus/prices.json'
+            for group, field, bad in [('price', 'input_cost_per_million', 'not-decimal'),
+                                      ('price', 'model', 42), ('source', 'checked_at', 'today'),
+                                      ('source', 'attempted_at', float('inf'))]:
+                with self.subTest(field=field):
+                    data = json.loads(json.dumps(valid))
+                    item = data['prices'][0] if group == 'price' else data['sources']['nous']
+                    item[field] = bad
+                    path.write_text(json.dumps(data))
+                    with patch('time.time', return_value=1000010):
+                        summary = worker.summary(home, 7)
+                    self.assertEqual(summary['totals']['api_calls'], 4)
+                    self.assertTrue(summary['pricing']['stale'])
+                    self.assertEqual(summary['pricing']['price_count'], 0)
+
+    def test_oversized_replacement_cannot_destroy_last_readable_catalog(self):
+        import pricing_catalog as catalog
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            write_prices(home)
+            with patch.object(catalog, 'MAX_CACHE_BYTES', 5), self.assertRaises(ValueError):
+                write_prices(home, '0.00001')
+            self.assertEqual(input_rate(catalog.lookup_price(home, 'nous', 'synthetic/model-0')), 2)
+
     def test_snapshot_preserves_exact_route_native_and_ambiguous_lookup_contracts(self):
         from test_pricing_catalog import catalog, model, openai_page, anthropic_page
         from test_pricing_extra import deepseek_page, opencode_page, hive_page
