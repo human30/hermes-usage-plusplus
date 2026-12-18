@@ -26,25 +26,36 @@ class SnapshotCache:
             return {**prior[1], 'status': 'stale', 'error': reason}
         return error_result(reason)
 
-    def get(self, key, loader, *, ttl=60):
+    def get(self, key, loader, *, ttl=60, queue_timeout=0):
         with self._guard:
             cached = self._values.get(key)
             if cached and time.monotonic() - cached[0] < ttl:
                 return cached[1]
             pending = self._busy.get(key)
             if pending is None:
-                if not self._slots.acquire(blocking=False):
+                # A new dashboard can issue one account request and all three
+                # date ranges before the first worker exits. Bound both the
+                # running set and its backlog, including cancelled HTTP calls.
+                if len(self._busy) >= 4:
                     return self._failure(key, '다른 조회가 진행 중입니다. 잠시 후 다시 확인하세요.')
                 self._busy[key] = shared = Future()
         if pending is not None:
             # Concurrent tabs may request the same snapshot before the first load
             # has a cached value. Join that worker without holding the cache lock.
             try:
-                return pending.result(timeout=31)
+                return pending.result(timeout=31 + queue_timeout)
             except TimeoutError:
                 with self._guard:
                     return self._failure(key, '다른 조회의 응답 대기 시간을 초과했습니다.')
+        # Wait outside the guard so completed workers can release their slots.
+        acquired = False
         try:
+            acquired = self._slots.acquire(timeout=queue_timeout)
+            if not acquired:
+                with self._guard:
+                    result = self._failure(key, '다른 조회가 진행 중입니다. 잠시 후 다시 확인하세요.')
+                shared.set_result(result)
+                return result
             try:
                 result = loader()
                 if not isinstance(result, dict):
@@ -63,7 +74,8 @@ class SnapshotCache:
         finally:
             with self._guard:
                 del self._busy[key]
-                self._slots.release()
+                if acquired:
+                    self._slots.release()
 
 
 CACHE = SnapshotCache()
@@ -87,7 +99,7 @@ def fetch_snapshot(kind, days=30, *, refresh=False):
                    '--home', str(home), '--days', str(days)]
         return run_child(command, timeout=30, env=env, scratch=home/'cache'/'scratch')
     ttl = 300 if kind == 'accounts' else 60
-    return CACHE.get(key, load, ttl=0 if refresh else ttl)
+    return CACHE.get(key, load, ttl=0 if refresh else ttl, queue_timeout=6)
 
 
 def error_result(reason):

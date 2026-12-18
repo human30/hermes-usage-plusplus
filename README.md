@@ -29,7 +29,7 @@ https://github.com/human30/hermes-usage-plusplus.git
 
 1. 설치 대화상자가 저장소를 검사할 때까지 기다립니다.
 2. **Agent와 Desktop을 모두 선택**하고, Agent를 설치할 연결·프로필이 맞는지 확인합니다.
-3. 설치 후 활성화 옵션을 선택하고 설치를 승인합니다.
+3. 설치 후 활성화 옵션을 선택하고 설치를 승인합니다. Node 패키지는 개발용 미리보기와 테스트에서만 사용합니다. 플러그인 설치 중 Node 의존성을 설치할지 묻는다면 건너뛰어도 됩니다.
 4. 설치 후 **Capabilities → Plugins → Filters → Installed**에서 `usage`를 검색합니다. 공식 온라인 카탈로그에는 등록되지 않았으므로 **Installed** 목록에서 찾으세요.
 5. **Usage+ 카드의 제목을 눌러 상세 화면**을 엽니다. **`Agent: Usage+`와 `Desktop: Usage+`를 각각 ON**으로 확인합니다.
 6. 왼쪽 사이드바의 **Usage+**를 엽니다. 7일·30일·90일 선택과 새로고침을 사용할 수 있습니다.
@@ -132,7 +132,7 @@ Get-ScheduledTaskInfo -TaskName Hermes_UsagePlus_Prices
 
 ## 안전 구조
 
-API handler는 async이며 SQL·계정 HTTP 요청은 별도 일회성 Python 프로세스에서 실행합니다. 같은 프로필에서 동시에 들어온 동일 조회는 한 작업으로 처리하며 동시에 실행하는 작업은 2개로 제한합니다. 30초를 넘긴 작업은 종료합니다. 정상 응답은 사용량 60초, 계정 300초간 재사용하며 다시 조회하다 실패하면 마지막 정상값과 경고를 표시합니다. UI에는 React error boundary가 있습니다.
+API handler는 async이며 SQL·계정 HTTP 요청은 별도 일회성 Python 프로세스에서 실행합니다. 같은 프로필에서 동시에 들어온 동일 조회는 한 작업으로 처리하며 동시에 실행하는 작업은 2개로 제한합니다. 초기 화면에서 기간을 연속으로 바꾸면 추가 조회 2건까지 최대 6초간 대기합니다. 실행을 시작한 작업은 30초를 넘기면 종료합니다. 정상 응답은 사용량 60초, 계정 300초간 재사용하며 다시 조회하다 실패하면 마지막 정상값과 경고를 표시합니다. UI에는 React error boundary가 있습니다.
 
 원본 `state.db`는 읽기 전용이며 메시지 본문을 검색하지 않습니다. 별도 `cache/usage-plus/metrics.db`에는 session/request 식별자, 모델/provider, 시간·token 숫자만 기록합니다. prompt/response/URL/key는 저장하지 않습니다. 기록을 프로필별로 모아 쓰고 DB당 최근 표본을 최대 50,000개까지 보관합니다.
 
@@ -142,7 +142,7 @@ API handler는 async이며 SQL·계정 HTTP 요청은 별도 일회성 Python �
 
 ## 검증
 
-GitHub 저장소를 대상으로 Hermes의 실제 `probePluginRepo`에서 **Agent + Desktop** 탐지를 확인했습니다. 별도 임시 디렉터리에 `installDesktopPluginFromGit`으로 Desktop을 설치하고 원본 UI 파일·통합 패키지 marker를 확인했으며, 격리된 `HERMES_HOME`에서 CLI Agent 신규 설치와 `hermes plugins doctor`도 통과했습니다. 이 설치 검증은 기존 운영 설정을 덮어쓰지 않습니다. 인증된 Windows 환경에서 검증했으며 다른 기기의 GitHub 인증이나 Mac 설치 완료를 의미하지는 않습니다.
+GitHub 저장소를 대상으로 Hermes의 실제 `probePluginRepo`에서 **Agent + Desktop** 탐지를 확인했습니다. 별도 임시 디렉터리에 `installDesktopPluginFromGit`으로 Desktop을 설치하고 원본 UI 파일·통합 패키지 marker를 확인했으며, 격리된 `HERMES_HOME`에서 CLI Agent 신규 설치와 `hermes plugins doctor`도 통과했습니다. 이 설치 검증은 기존 운영 설정을 덮어쓰지 않습니다. macOS용 Hermes Agent 1.0.7에서도 임시 프로필에 두 구성 요소를 Git으로 설치하고, 앱 내장 Python과 실제 Dashboard에서 기간 변경, 새로고침, 제공자별 합계를 확인했습니다. 사용자 환경마다 저장소 접근과 서비스별 인증이 필요합니다.
 
 ```powershell
 python -m unittest discover -s ./tests -p 'test_*.py' -v

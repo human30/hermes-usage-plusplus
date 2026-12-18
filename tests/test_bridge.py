@@ -82,6 +82,48 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(cache.get('key', lambda: None, ttl=0)['status'], 'stale')
 
+    def test_fast_period_changes_queue_behind_initial_account_and_usage_requests(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        from unittest.mock import patch
+        import bridge
+        cache = bridge.SnapshotCache()
+        release = threading.Event()
+        full = threading.Event()
+        ready = threading.Barrier(3)
+        active = peak = 0
+        lock = threading.Lock()
+        def load(*args, **kwargs):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            if not release.is_set():
+                ready.wait(timeout=4)
+                release.wait(timeout=5)
+            with lock:
+                active -= 1
+            return {'status': 'ok'}
+        acquire = cache._slots.acquire
+        def acquire_slot(*args, **kwargs):
+            with cache._guard:
+                if len(cache._busy) == 4:
+                    full.set()
+            return acquire(*args, **kwargs)
+        with patch.object(bridge, 'CACHE', cache), patch.object(bridge, 'run_child', load), \
+                patch.object(cache._slots, 'acquire', acquire_slot), ThreadPoolExecutor(max_workers=4) as pool:
+            try:
+                requests = [pool.submit(bridge.fetch_snapshot, kind) for kind in ('summary', 'accounts')]
+                ready.wait(timeout=4)
+                requests.extend(pool.submit(bridge.fetch_snapshot, 'summary', days) for days in (7, 90))
+                self.assertTrue(full.wait(3))
+                self.assertEqual(cache.get('overflow', lambda: self.fail('backlog exceeded'))['status'], 'error')
+            finally:
+                release.set()
+            self.assertEqual([r.result(5)['status'] for r in requests], ['ok'] * 4)
+            self.assertEqual(peak, 2)
+            self.assertEqual(cache._busy, {})
+
     def test_nonfinite_or_invalid_child_json_never_reaches_the_gateway(self):
         import tempfile
         import bridge

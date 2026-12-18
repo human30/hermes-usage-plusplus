@@ -52,10 +52,6 @@ try {
                     self.assertIn('refusing to overwrite', output)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 @unittest.skipUnless(shutil.which('sh') and sys.platform != 'win32', 'POSIX shell required')
 class SystemdTests(unittest.TestCase):
     def setUp(self):
@@ -97,3 +93,7 @@ class SystemdTests(unittest.TestCase):
         self.assertFalse(self.calls.exists())
         self.assertEqual(self.install().returncode, 0)
         self.assertIn('enable --now usage-plus-prices.timer', self.calls.read_text())
+
+
+if __name__ == '__main__':
+    unittest.main()

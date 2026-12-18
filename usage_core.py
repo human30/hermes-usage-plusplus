@@ -475,7 +475,7 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
     totals['displayed_models'] = len(models)
     result = dict(status='ok', fetched_at=now, period_days=days, period_basis='session_started_at',
                   models=models, totals=totals, warnings=warnings)
-    if unreadable and unreadable == len(homes):
+    if unreadable and not groups:
         # Do not replace a usable cached snapshot with a false zero.
         result.update(status='error', error='읽을 수 있는 사용 기록이 없습니다. 잠시 후 다시 시도하세요.')
         del result['totals']
