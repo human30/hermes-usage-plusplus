@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import functools
+import math
 import re
 import sqlite3
 import time
@@ -115,7 +116,7 @@ def canonical_provider(u_prov: str = '', s_prov: str = '', base_url: str = '', m
     Only recorded evidence is used; a model name alone never assigns a provider.
 
     * A specific recorded provider on the row wins.
-    * An unrecorded (empty) row inherits its session's provider.
+    * An empty row provider inherits the session unless its own route differs.
     * An explicit 'custom' row takes the session's provider only when its own
       route is the session's route. A different route is classified by that
       route alone, and a legacy row without a route of its own never inherits
@@ -132,8 +133,8 @@ def canonical_provider(u_prov: str = '', s_prov: str = '', base_url: str = '', m
         return u
     s_url = _route_key(base_url)
     r_url = _route_key(row_url)
-    if not u:
-        return _session_provider(s, r_url or s_url, pool_model)
+    if not u and not r_url:
+        return _session_provider(s, s_url, pool_model)
     if r_url:
         if s_url and r_url == s_url:
             return _session_provider(s, s_url, pool_model)
@@ -149,16 +150,13 @@ def group_key(model):
     return canonical_model(model).casefold()
 
 
-def verified_argon_search_sql(usage_cols, session_cols):
-    """Predicate for a generic billing row with a matching AIStudio2API route.
-
-    SQL references the fixed aliases u and s; never copy URL values into output.
-    """
-    if 'billing_base_url' not in usage_cols or not {'billing_provider', 'billing_base_url'} <= session_cols:
-        return '0'
-    return ("lower(u.model)='gemini-4-argon-search' AND u.billing_provider='custom' "
-            "AND s.billing_provider='aistudio2api' AND trim(u.billing_base_url)!='' "
-            "AND u.billing_base_url=s.billing_base_url")
+def provider_sql(usage_cols, session_cols):
+    """Match provider assignment in usage and coverage without returning URLs."""
+    session = ("s.billing_provider" if "billing_provider" in session_cols else
+               "s.model_provider" if "model_provider" in session_cols else "''")
+    base = "s.billing_base_url" if "billing_base_url" in session_cols else "''"
+    route = "u.billing_base_url" if "billing_base_url" in usage_cols else "''"
+    return f"canonical_provider(u.billing_provider, {session}, {base}, u.model, {route})"
 
 
 def open_readonly(path: Path, *, deadline=None):
@@ -202,22 +200,72 @@ def reference_price(provider: str, model: str):
 
 
 def api_value(row, entry):
-    from decimal import Decimal
+    from decimal import Decimal, DecimalException
     if entry is None:
         return None
     amount = Decimal(0)
     fields = (('input_tokens', 'input_cost_per_million'), ('output_tokens', 'output_cost_per_million'),
               ('cache_read_tokens', 'cache_read_cost_per_million'), ('cache_write_tokens', 'cache_write_cost_per_million'))
-    for field, rate_key in fields:
-        tokens = int(row.get(field) or 0)
-        rate = getattr(entry, rate_key)
-        if tokens and rate is None:
-            return None
-        if rate is not None:
-            amount += Decimal(tokens) * rate / Decimal(1000000)
-    if entry.request_cost is not None:
-        amount += Decimal(row['api_calls']) * entry.request_cost
-    return float(amount) if amount.is_finite() and amount >= 0 else None
+    try:
+        for field, rate_key in fields:
+            tokens = int(row.get(field) or 0)
+            if not tokens:
+                continue
+            rate = getattr(entry, rate_key, None)
+            if rate is None or rate < 0:
+                return None
+            amount += Decimal(tokens) * Decimal(str(rate)) / 1_000_000
+        request = getattr(entry, 'request_cost', None)
+        if request is not None:
+            amount += Decimal(row['api_calls']) * Decimal(str(request))
+        value = float(amount)
+        return value if math.isfinite(value) and value >= 0 else None
+    except (ValueError, TypeError, OverflowError, DecimalException):
+        return None
+
+
+def price_usage(row, lookup, native_lookup=None, reference=reference_price):
+    """Price the recorded ID before grouping for display. Never strip a dated tariff."""
+    provider, model = row['provider'], row['raw_model']
+    alias = canonical_model(model)
+    if SNAPSHOT_SUFFIX.search(model.strip()):
+        alias = model
+    entry = None
+    for resolve in (lookup, native_lookup, reference if lookup is not reference else None):
+        if resolve is None:
+            continue
+        for name in dict.fromkeys((model, alias)):
+            candidate = resolve(provider, name)
+            if candidate is None:
+                continue
+            entry = candidate
+            value = api_value(row, entry)
+            if value is not None:
+                basis = 'native_reference' if resolve is reference else getattr(entry, 'pricing_basis', 'route')
+                return value, entry, basis
+    return None, entry, None
+
+
+def _price_group(row, parts, lookup, native_lookup):
+    values, tariffs, adjustments = [], set(), set()
+    entry = basis = None
+    for part in parts:
+        value, price, kind = price_usage(part, lookup, native_lookup, reference_price)
+        if value is not None:
+            values.append(value)
+            tariffs.add((kind, getattr(price, 'provider', None), getattr(price, 'model', None),
+                         getattr(price, 'source', None)))
+            entry, basis = price, kind
+            adjustments.update(getattr(price, 'reference_adjustments', ()) or ())
+    if len(tariffs) > 1:
+        entry, basis = None, 'multiple'
+    row.update(api_value_usd=math.fsum(values) if values else None,
+               api_value_partial=bool(values) and len(values) < len(parts),
+               pricing_source=getattr(entry, 'source', None), pricing_version=getattr(entry, 'pricing_version', None),
+               pricing_source_url=getattr(entry, 'source_url', None), pricing_basis=basis,
+               pricing_provider=getattr(entry, 'provider', None), pricing_model=getattr(entry, 'model', None),
+               pricing_reference_adjustments=sorted(adjustments),
+               avg_tps=None, avg_latency_s=None, timing_samples=0)
 
 
 def collect_state_homes(home: Path) -> list[Path]:
@@ -254,44 +302,67 @@ def _home_groups(db_path: Path, cutoff: float, deadline: float) -> tuple[list[di
         con.execute("BEGIN")  # Keep both aggregates on the same read snapshot.
         tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {'sessions', 'session_model_usage'} <= tables:
+            if ('session_model_usage' in tables or
+                    ('sessions' in tables and con.execute('SELECT 1 FROM sessions LIMIT 1').fetchone())):
+                raise sqlite3.DatabaseError('missing usage schema')
             return [], {}
-        con.create_function('canonical_model', 1, canonical_model, deterministic=True)
         con.create_function('group_key', 1, group_key, deterministic=True)
         con.create_function('canonical_provider', 5, canonical_provider, deterministic=True)
         session_cols = {r[1] for r in con.execute('PRAGMA table_info(sessions)')}
         usage_cols = {r[1] for r in con.execute('PRAGMA table_info(session_model_usage)')}
-        s_p = "s.billing_provider" if "billing_provider" in session_cols else ("s.model_provider" if "model_provider" in session_cols else "''")
-        s_url = "s.billing_base_url" if "billing_base_url" in session_cols else "''"
-        u_url = "u.billing_base_url" if "billing_base_url" in usage_cols else "''"
-        verified = verified_argon_search_sql(usage_cols, session_cols)
-        provider_col = (f"CASE WHEN {verified} THEN 'aistudio2api' "
-                        f"ELSE canonical_provider(u.billing_provider, {s_p}, {s_url}, u.model, {u_url}) END")
+        provider_col = provider_sql(usage_cols, session_cols)
         sums = ','.join(f'SUM(u.{key}) AS {key}' for key in COUNTERS)
         source = '''FROM session_model_usage u JOIN sessions s ON s.id=u.session_id
                     WHERE s.started_at >= ?'''
-        sql = f'''SELECT group_key(u.model) AS group_key, {provider_col} AS provider,
-                MAX(CASE WHEN canonical_model(u.model)=u.model THEN u.model END) AS exact_model,
-                MAX(u.model) AS max_model,
+        sql = f'''SELECT u.model AS raw_model, {provider_col} AS provider,
+                MIN(IFNULL(u.billing_provider,'')) AS first_provider, MAX(IFNULL(u.billing_provider,'')) AS last_provider,
                 GROUP_CONCAT(DISTINCT NULLIF(TRIM(u.billing_mode), '')) AS billing_mode,
-                GROUP_CONCAT(u.model, char(31)) AS model_variants,
                 {sums}, SUM(u.api_call_count) AS api_calls,
-                SUM(CASE WHEN u.task='' THEN u.api_call_count ELSE 0 END) AS main_calls,
+                SUM(CASE WHEN COALESCE(u.task,'')='' THEN u.api_call_count ELSE 0 END) AS main_calls,
                 SUM(CASE WHEN u.task!='' THEN u.api_call_count ELSE 0 END) AS aux_calls,
                 COUNT(DISTINCT u.session_id) AS sessions,
-                MIN(CASE WHEN u.cost_status='actual' AND u.actual_cost_usd IS NOT NULL THEN 1 ELSE 0 END) AS actual_ok,
+                MIN(CASE WHEN u.cost_status='actual' AND typeof(u.actual_cost_usd) IN ('integer','real') AND abs(u.actual_cost_usd) < 1e308 THEN 1 ELSE 0 END) AS actual_ok,
                 SUM(u.actual_cost_usd) AS actual_sum,
-                MIN(CASE WHEN u.cost_status IN ('actual','estimated','included') AND u.estimated_cost_usd IS NOT NULL THEN 1 ELSE 0 END) AS estimated_ok,
+                MIN(CASE WHEN u.cost_status IN ('actual','estimated','included') AND typeof(u.estimated_cost_usd) IN ('integer','real') AND abs(u.estimated_cost_usd) < 1e308 THEN 1 ELSE 0 END) AS estimated_ok,
                 SUM(u.estimated_cost_usd) AS estimated_sum,
                 SUM(u.input_tokens+u.cache_read_tokens+u.cache_write_tokens+u.output_tokens) AS volume
             {source}
-            GROUP BY group_key(u.model), {provider_col}'''
+            GROUP BY u.model, {provider_col}'''
         rows = [dict(row) for row in con.execute(sql, (cutoff,))]
-        sessions = {r['group_key']: r['sessions'] for r in rows}
-        if len(sessions) != len(rows):
-            # Only models spanning providers can share sessions between rows.
-            # Count in SQLite without materializing all usage rows or exposing IDs.
-            sessions = dict(con.execute(f'''SELECT group_key(u.model), COUNT(DISTINCT u.session_id)
-                                            {source} GROUP BY group_key(u.model)''', (cutoff,)))
+        # Most provider/model pairs need only this query. Recount sessions only
+        # when the same session could span multiple spellings or providers.
+        providers = {}
+        for row in rows:
+            raw = row['raw_model']
+            if not isinstance(raw, str) or not isinstance(row['provider'], str):
+                raise sqlite3.DataError('invalid model')
+            row['group_key'] = group_key(raw)
+            providers.setdefault((row['group_key'], row['provider']), []).append(row)
+        sessions = {key: variants[0]['sessions'] for (key, _), variants in providers.items()}
+        if len(sessions) < len(rows):
+            # Count the model and each merged provider in a single pass. Bound
+            # the number of DISTINCT accumulators even with many custom routes.
+            repeated = sorted({provider for (_, provider), group in providers.items() if len(group) > 1})
+            if all(r['first_provider'] == r['last_provider'] == r['provider'] for r in rows):
+                provider_col = 'u.billing_provider'
+            if len(repeated) <= 4:
+                extra = ''.join(f',COUNT(DISTINCT CASE WHEN {provider_col}=? THEN u.session_id END)'
+                                for _ in repeated)
+                for key, count, *counts in con.execute(f'''SELECT group_key(u.model),
+                        COUNT(DISTINCT u.session_id){extra} {source} GROUP BY 1''', (*repeated, cutoff)):
+                    sessions[key] = count
+                    for provider, total in zip(repeated, counts):
+                        if total:
+                            providers[key, provider][0]['sessions'] = total
+            else:
+                sessions = dict(con.execute(f'''SELECT group_key(u.model), COUNT(DISTINCT u.session_id)
+                                                {source} GROUP BY 1''', (cutoff,)))
+                for key, provider, count in con.execute(f'''SELECT group_key(u.model), {provider_col},
+                        COUNT(DISTINCT u.session_id) {source} GROUP BY 1, 2''', (cutoff,)):
+                    providers[key, provider][0]['sessions'] = count
+            for group in providers.values():
+                for variant in group[1:]:
+                    variant['sessions'] = 0
         return rows, sessions
 
 
@@ -306,12 +377,13 @@ def _merge_groups(groups, sessions) -> list[dict[str, Any]]:
                                      variants=[], api_calls=0, main_calls=0, aux_calls=0, sessions=0,
                                      actual_ok=True, actual_sum=0.0, estimated_ok=True, estimated_sum=0.0,
                                      volume=0, **{k: 0 for k in COUNTERS})
-        if g['exact_model'] is not None and (row['exact'] is None or g['exact_model'] > row['exact']):
-            row['exact'] = g['exact_model']
-        if g['max_model'] is not None and (row['max_model'] is None or g['max_model'] > row['max_model']):
-            row['max_model'] = g['max_model']
+        name = g['raw_model']
+        if name == canonical_model(name) and (row['exact'] is None or name > row['exact']):
+            row['exact'] = name
+        if row['max_model'] is None or name > row['max_model']:
+            row['max_model'] = name
         row['modes'].update(m for m in (g['billing_mode'] or '').split(',') if m.strip())
-        row['variants'].append(g['model_variants'] or '')
+        row['variants'].append(g)
         for k in (*COUNTERS, 'api_calls', 'main_calls', 'aux_calls', 'sessions', 'volume'):
             row[k] += int(g[k] or 0)
         row['actual_ok'] = row['actual_ok'] and g['actual_ok'] == 1
@@ -325,10 +397,10 @@ def _merge_groups(groups, sessions) -> list[dict[str, Any]]:
             model=row['exact'] if row['exact'] is not None else canonical_model(row['max_model']),
             provider=row['provider'],
             billing_mode=','.join(sorted(row['modes'])),
-            model_variants='\x1f'.join(v for v in row['variants'] if v),
+            _parts=row['variants'],
             **{k: row[k] for k in (*COUNTERS, 'api_calls', 'main_calls', 'aux_calls', 'sessions')},
-            actual_cost_usd=row['actual_sum'] if row['actual_ok'] else None,
-            estimated_cost_usd=row['estimated_sum'] if row['estimated_ok'] else None,
+            actual_cost_usd=row['actual_sum'] if row['actual_ok'] and math.isfinite(row['actual_sum']) else None,
+            estimated_cost_usd=row['estimated_sum'] if row['estimated_ok'] and math.isfinite(row['estimated_sum']) else None,
             _volume=row['volume']))
     rows.sort(key=lambda r: (-r['_volume'], r['provider'] or '', r['model'] or ''))
     for row in rows:
@@ -365,7 +437,8 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
     for row in models:
         for key in (*COUNTERS, 'api_calls', 'main_calls', 'aux_calls'):
             row[key] = int(row[key] or 0)
-        row['model_variants'] = sorted({name for name in (row.pop('model_variants', '') or '').split('\x1f') if name})
+        parts = row.pop('_parts')
+        row['model_variants'] = sorted({part['raw_model'] for part in parts if part['raw_model']})
         row['billing_modes'] = [mode.strip() for mode in (row.get('billing_mode') or '').split(',') if mode.strip()]
         row['billing_mode'] = ', '.join(row['billing_modes'])
         row['merged_models'] = [name for name in row['model_variants'] if name != row['model']]
@@ -373,38 +446,16 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
         observed = row['cache_read_tokens'] > 0 or row['cache_write_tokens'] > 0
         row['cache_status'] = 'observed' if observed else 'unknown'
         row['cache_hit_pct'] = row['cache_read_tokens'] / row['prompt_tokens'] * 100 if observed and row['prompt_tokens'] else None
-        row.update(api_value_usd=None, pricing_source=None, pricing_version=None,
-                   pricing_source_url=None, pricing_basis=None, pricing_provider=None, pricing_model=None,
-                   pricing_reference_adjustments=[],
-                   avg_tps=None, avg_latency_s=None, timing_samples=0)
-        entry = lookup(row['provider'], row['model'])
-        row['api_value_usd'] = api_value(row, entry)
-        if row['api_value_usd'] is None and native_price_lookup is not None:
-            native = native_price_lookup(row['provider'], row['model'])
-            value = api_value(row, native)
-            if value is not None:
-                entry, row['api_value_usd'] = native, value
-        if row['api_value_usd'] is None:
-            ref = reference_price(row['provider'], row['model'])
-            value = api_value(row, ref)
-            if value is not None:
-                entry, row['api_value_usd'] = ref, value
-                row['pricing_basis'] = 'native_reference'
-        if entry:
-            row['pricing_source'] = entry.source
-            row['pricing_version'] = getattr(entry, 'pricing_version', None)
-            row['pricing_source_url'] = getattr(entry, 'source_url', None)
-            if not row.get('pricing_basis'):
-                row['pricing_basis'] = getattr(entry, 'pricing_basis', 'route')
-            row['pricing_provider'] = getattr(entry, 'provider', None)
-            row['pricing_model'] = getattr(entry, 'model', None)
-            row['pricing_reference_adjustments'] = list(getattr(entry, 'reference_adjustments', []))
+        _price_group(row, parts, lookup, native_price_lookup)
     if any('search_grounding' in row['pricing_reference_adjustments'] for row in models):
         warnings.append('Gemini Search API 환산액은 토큰 단가 기준이며 Google 검색 요금은 포함하지 않습니다.')
     # Totals cover every group; only the displayed rows are capped.
     totals: dict[str, Any] = {key: sum(m[key] for m in models) for key in ('api_calls', 'input_tokens', 'output_tokens', 'prompt_tokens', 'cache_read_tokens')}
     priced = [m['api_value_usd'] for m in models if m['api_value_usd'] is not None]
-    totals.update(api_value_usd=sum(priced) if priced else None, priced_models=len(priced), models=len(models))
+    def complete(row):
+        return row['api_value_usd'] is not None and not row['api_value_partial']
+    totals.update(api_value_usd=math.fsum(priced) if priced else None,
+                  priced_models=sum(map(complete, models)), models=len(models))
     # Keep flat provider rows for older clients, but never truncate a
     # model halfway through its breakdown or reprice combined token counts.
     by_model = {}
@@ -412,7 +463,7 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
         by_model.setdefault(row['model_key'], []).append(row)
     totals['unique_models'] = len(by_model)
     totals['fully_priced_models'] = sum(
-        all(row['api_value_usd'] is not None for row in rows) for rows in by_model.values())
+        all(map(complete, rows)) for rows in by_model.values())
     if len(models) > MAX_MODEL_ROWS:
         models = []
         for rows in sorted(by_model.values(),
@@ -424,7 +475,7 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
     totals['displayed_models'] = len(models)
     result = dict(status='ok', fetched_at=now, period_days=days, period_basis='session_started_at',
                   models=models, totals=totals, warnings=warnings)
-    if unreadable and unreadable == len(homes):
+    if unreadable and not groups:
         # Do not replace a usable cached snapshot with a false zero.
         result.update(status='error', error='읽을 수 있는 사용 기록이 없습니다. 잠시 후 다시 시도하세요.')
         del result['totals']

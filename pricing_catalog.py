@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import hashlib
 import os
 import re
@@ -12,7 +13,7 @@ import time
 import urllib.request
 from urllib.parse import urlsplit
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,9 +44,9 @@ MAX_CACHE_BYTES = 16 * 1024 * 1024
 TOTAL_BUDGET_SECONDS = 55
 FETCH_BUDGET_SECONDS = 40
 SOURCE_PROCESS_SECONDS = 12
-# StepFun's official HTML can stream for ~18s despite fast response headers.
+# Documentation sites can stream slowly despite fast response headers.
 # Keep its worker bounded by the shared fetch deadline and the same socket limits.
-SOURCE_PROCESS_OVERRIDES = {'stepfun': 24}
+SOURCE_PROCESS_OVERRIDES = {'stepfun': 24, 'google': 24, 'meta': 24}
 ERROR_CODES = {'source_failed', 'schema_error', 'timeout', 'response_too_large', 'transport_error'}
 # Sources served as JSON rather than HTML.
 JSON_SOURCES = {'nous', 'openrouter'} | set(EXTRA_JSON_SOURCES)
@@ -72,7 +73,7 @@ META_MODELS = {
                            'muse-spark-1.3': 'standard',
                            'muse-spark-1.2-contributor': 'contributor',
                            'muse-spark-1.3-contributor': 'contributor'},
-    'muse-ember-pricing': {'muse-ember-1.0': 'tiered'},
+    'muse-ember-pricing': {'muse-ember-1.0': 'tiered', 'muse-ember-1.1': 'standard'},
 }
 
 
@@ -190,6 +191,10 @@ def _path(home):
     return Path(home) / 'cache' / 'usage-plus' / 'prices.json'
 
 
+def _valid_time(value):
+    return type(value) in (float, int) and 0 <= value <= 253402300799 and math.isfinite(value)
+
+
 def _read(home):
     try:
         with _path(home).open('rb') as stream:
@@ -203,23 +208,31 @@ def _read(home):
         data = json.loads(payload)
         if (not isinstance(data, dict) or data.get('schema_version') != 1
                 or not isinstance(data.get('sources'), dict) or not isinstance(data.get('prices'), list)
-                or set(data['sources']) - set(SOURCES) or 'updated_at' not in data):
+                or set(data['sources']) - set(SOURCES) or not _valid_time(data.get('updated_at'))):
             raise ValueError('invalid_cache')
         seen = set()
         for row in data['prices']:
             name = row['source_id']
             pair = (name, row['model'])
-            if (name not in SOURCES or row['provider'] != name or pair in seen
+            if (name not in data['sources'] or pair in seen
+                    or row['provider'] != ('upstage' if name == 'upstage45' else name)
+                    or not isinstance(row['model'], str) or not row['model'].strip()
+                    or not isinstance(row.get('model_version', ''), str)
+                    or not isinstance(row.get('pricing_version'), str)
+                    or not _valid_time(row['checked_at'])
                     or not row['source'].startswith(SOURCES[name] + ' | ')):
                 raise ValueError('invalid_provenance')
             seen.add(pair)
             for field in (*RATE_FIELDS, 'request_cost'):
                 _rate(row[field])
         for name, info in data['sources'].items():
-            if info['status'] not in ('ok', 'error') or info['url'] != SOURCES[name]:
+            if (info['status'] not in ('ok', 'error') or info['url'] != SOURCES[name]
+                    or not _valid_time(info['attempted_at']) or type(info['count']) is not int
+                    or ((info['status'] == 'ok' or info.get('checked_at') is not None)
+                        and not _valid_time(info.get('checked_at')))):
                 raise ValueError('invalid_source')
         return data
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, DecimalException, RecursionError):
         return {'schema_version': 1, 'updated_at': None, 'sources': {}, 'prices': []}
 
 
@@ -545,11 +558,19 @@ def _parse_meta(document, checked_at):
             continue
         mentioned = [(model, mode) for model, mode in sorted(supported.items())
                      if _mentions(table.get('intro'), model)]
+        if table.get('heading') == 'muse-ember-pricing' and len(mentioned) > 1:
+            # The section names both Ember versions before two separate tariffs.
+            # Bind only to the local version caption nearest this table.
+            captions = re.findall(r'Muse Ember (1\.[01]) \( (muse-ember-1\.[01]) \) (rates:|has two price tiers,)',
+                                  ' '.join(table['intro'].split()))
+            if not captions or captions[-1][1] != 'muse-ember-' + captions[-1][0]:
+                raise ValueError('ambiguous_ember_version')
+            mentioned = [(captions[-1][1], supported[captions[-1][1]])]
         if not mentioned:
             continue
         columns = {label: index for index, label in enumerate(cells[0])
                    if label in META_MODES.values()}
-        if not columns:
+        if not columns or len(set(cells[0])) != len(cells[0]):
             raise ValueError('changed_native_modes')
         width = len(cells[0])
         values = {}
@@ -614,7 +635,7 @@ def _parse_native_table(name, document, checked_at):
         if not cells or cells[0] != headers:
             continue
         labels = {'GLM-5.3-Flash'} if name == 'zai' else {
-            'step-5-preview', 'step-3.7-flash', 'step-3.5-flash',
+            'step-5', 'step-5-preview', 'step-3.7-flash', 'step-3.5-flash',
             'step-3.5-flash-2603', 'step-1o-turbo-vision'}
         for r in cells[1:]:
             if not r or r[0] not in labels:
@@ -645,11 +666,11 @@ def _parse_native_table(name, document, checked_at):
         condition = 'Model-owner official USD/1M token API reference; tools/storage excluded; not billed'
         row = _row(name, model, checked_at, condition)
         row.update(input_cost_per_million=rates[0], cache_read_cost_per_million=rates[1], output_cost_per_million=rates[2])
-        if name == 'stepfun' and model == 'step-5-preview':
-            if not any(re.match(
-                    r'For step-5-preview\s*, the cache-miss input price includes '
-                    r'writing new content to the cache\.(?=\s|$)', paragraph)
-                    for paragraph in document.paragraphs):
+        if name == 'stepfun' and model in ('step-5', 'step-5-preview'):
+            if not any(match and model in match[1].split(' and ') for match in (
+                    re.match(r'For (step-5(?: and step-5-preview)?|step-5-preview)\s*, '
+                             r'the cache-miss input price includes writing new content to the cache\.(?=\s|$)',
+                             paragraph) for paragraph in document.paragraphs)):
                 raise ValueError('unverified_write_semantics')
             row['cache_write_cost_per_million'] = rates[0]
             row['source'] += '; cache writes included in cache-miss input price'
@@ -718,6 +739,8 @@ def refresh_prices(home: Path, *, sources=None) -> dict:
             temporary = stream.name
             json.dump(result, stream, allow_nan=False)
             stream.flush()
+            if os.fstat(stream.fileno()).st_size > MAX_CACHE_BYTES:
+                raise ValueError('cache_too_large')
             os.fsync(stream.fileno())
         for attempt in range(4):
             try:
@@ -753,14 +776,20 @@ class PriceSnapshot:
         self._exact_route = {}
         self._fold_route = {}
         self._thehive_encoded = {}
-        self._owner_rows = []
+        self._native = {}
+        self._encoded = {}
 
         for r in self._data['prices']:
             p, m = r['provider'], r['model']
             self._exact_route[(p, m)] = r
             self._fold_route.setdefault((p, m.casefold()), []).append(r)
             if p in _MODEL_OWNERS:
-                self._owner_rows.append(r)
+                # Short lists preserve ambiguous folded IDs for exact-case disambiguation.
+                spellings = {identifier.casefold() for identifier in _native_ids(r)}
+                for spelling in spellings:
+                    self._native.setdefault(spelling, []).append(r)
+                    for namespace in _owner_namespaces(p):
+                        self._encoded.setdefault(namespace + '-' + spelling, []).append(r)
             if p == 'thehive':
                 self._thehive_encoded.setdefault(m.replace('/', '-').casefold(), []).append(r)
 
@@ -811,11 +840,17 @@ def _route_match(rows, provider, model):
     return folded[0] if len(folded) == 1 else None
 
 
-def _native_reference(rows, model):
+_NAMESPACES = {'zai-org': 'zai', 'deepseek-ai': 'deepseek'}
+
+
+def _owner_namespaces(provider):
+    return {provider} | {key for key, owner in _NAMESPACES.items() if owner == provider}
+
+
+def _native_reference(rows, model, index=None):
     owners = _MODEL_OWNERS
     wrappers = {'opencode', 'opencode-go', 'opencodex', 'google-antigravity',
                 'aistudio', 'thehive', 'infron'}
-    namespaces = {'zai-org': 'zai', 'deepseek-ai': 'deepseek'}
     name = model
     for _ in range(4):
         prefix, sep, rest = name.partition('/')
@@ -825,20 +860,26 @@ def _native_reference(rows, model):
     name = name.removesuffix(':free').removesuffix('-free')
     prefix, sep, rest = name.partition('/')
     if sep:
-        owner = namespaces.get(prefix, prefix)
+        owner = _NAMESPACES.get(prefix, prefix)
         if owner not in owners:
             return None, []
         owners, name = {owner}, rest
-    candidates = [r for r in rows if r['provider'] in owners]
-    matches = _native_matches(candidates, name)
+    def candidates(identifier):
+        pool = rows if index is None else index._native.get(identifier.casefold(), ())
+        return [r for r in pool if r['provider'] in owners]
+
+    matches = _native_matches(candidates(name), name)
     if not matches and not sep and model != name:
         # Known transports encode maker/model as maker-model. Match a unique,
         # complete native ID/version; do not trim a dated snapshot or generation.
         folded = name.casefold()
-        matches = [r for r in candidates if any(
-            folded == (namespace + '-' + identifier).casefold()
-            for namespace in ({r['provider']} | {k for k, v in namespaces.items() if v == r['provider']})
-            for identifier in _native_ids(r))]
+        if index is not None:
+            matches = index._encoded.get(folded, ())
+        else:
+            matches = [r for r in candidates(name) if any(
+                folded == (namespace + '-' + identifier).casefold()
+                for namespace in _owner_namespaces(r['provider'])
+                for identifier in _native_ids(r))]
     adjustments = []
     if not matches:
         standard = name
@@ -856,7 +897,7 @@ def _native_reference(rows, model):
                 if candidate == standard:
                     break
                 standard = candidate
-                matches = [r for r in candidates if r['provider'] == family and r['model'] == standard]
+                matches = [r for r in candidates(standard) if r['provider'] == family and r['model'] == standard]
                 if matches:
                     if len(matches) == 1:
                         adjustments.append('standard_variant')
@@ -920,12 +961,12 @@ def _lookup_price(rows, provider: str, model: str, *, native_only=False, index=N
     if row is not None and reference_route:
         basis = 'provider_reference'
     if row is None:
-        candidate_rows = index._owner_rows if index is not None else rows
-        row, native_adjustments = _native_reference(candidate_rows, model)
+        row, native_adjustments = _native_reference(rows, model, index)
         if (row is None and requested == 'aistudio2api'
                 and model.casefold() == 'gemini-4-argon-search'):
             # This proxy label adds Search to Argon (AIStudio2API PR #32).
             # Google prices grounding per search query, not per model API call.
+            candidate_rows = index._native.get('gemini-4-argon', ()) if index is not None else rows
             matches = _native_matches([r for r in candidate_rows if r['provider'] == 'google'],
                                       'gemini-4-argon')
             if len(matches) == 1:

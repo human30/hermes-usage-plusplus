@@ -3,29 +3,43 @@ from __future__ import annotations
 import math
 import re
 import time
-
-
 from typing import Any
 
 
 ANTIGRAVITY_ALIASES = {'antigravity-oauth', 'antigravity-pool', 'google-antigravity', 'agy-gw'}
 
 
+SUPPORTED = {'nous', 'openai-codex', 'anthropic', 'openrouter', 'opencode-go', 'antigravity-oauth'}
+
+
 def fetch_one(provider, *, home=None):
     if provider in ANTIGRAVITY_ALIASES:
         return fetch_antigravity_pool(home=home)
-    from agent.account_usage import fetch_account_usage, build_nous_credits_snapshot, _fetch_portal_account
-    if provider == 'nous':
-        return snapshot_view(provider, build_nous_credits_snapshot(_fetch_portal_account(8)))
-    if provider not in {'openai-codex', 'anthropic', 'openrouter', 'opencode-go'}:
+    if provider not in SUPPORTED:
         return unavailable(provider, 'unsupported', '검증된 계정 쿼터·잔액 조회 adapter가 없습니다. 로컬 사용량에서 잔액을 추정하지 않습니다.')
+    if provider == 'nous':
+        # Hermes 1.x moved the Portal helper out of the account_usage facade.
+        # Keep that private dependency off every other provider's import path.
+        try:
+            from agent.account_usage_nous import build_nous_credits_snapshot, _fetch_portal_account
+        except ImportError:
+            from agent.account_usage import build_nous_credits_snapshot, _fetch_portal_account
+            account = _fetch_portal_account(8)
+        else:
+            account = _fetch_portal_account(8, stored_token_only=True)
+        return snapshot_view(provider, build_nous_credits_snapshot(account))
+    from agent.account_usage import fetch_account_usage
     return snapshot_view(provider, fetch_account_usage(provider, read_only=True))
+
+
+def _mapping(value):
+    return value if isinstance(value, dict) else {}
 
 
 def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
     """Read local agy-pool state.json (zero network, strictly read-only)."""
     import json
-    from datetime import datetime, timezone
+    from datetime import datetime
     from pathlib import Path
     state_path = Path.home() / '.local' / 'state' / 'agy-pool' / 'state.json'
     if not state_path.is_file():
@@ -33,15 +47,18 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
     try:
         with state_path.open('r', encoding='utf-8') as f:
             data = json.load(f)
-    except Exception as exc:
-        return unavailable('antigravity-oauth', 'error', f'풀 상태 파일 읽기 오류: {exc}')
+    except (OSError, ValueError, RecursionError):
+        return unavailable('antigravity-oauth', 'error', '풀 상태 파일을 읽을 수 없습니다.')
+    if not isinstance(data, dict):
+        return unavailable('antigravity-oauth', 'error', '풀 상태 파일 형식이 올바르지 않습니다.')
 
-    queue = data.get('queue', [])
-    accounts_data = data.get('accounts', {})
+    raw_queue = data.get('queue')
+    queue = list(dict.fromkeys(item for item in raw_queue if isinstance(item, str) and item)) if isinstance(raw_queue, list) else []
+    accounts_data = _mapping(data.get('accounts'))
     if not queue and not accounts_data:
         return unavailable('antigravity-oauth', 'unavailable', '풀에 등록된 계정이 없습니다.')
 
-    current = data.get('current')
+    current = data.get('current') if isinstance(data.get('current'), str) else None
     if not current:
         token_path = Path.home() / '.gemini' / 'antigravity-cli' / 'antigravity-oauth-token'
         if token_path.is_file():
@@ -55,7 +72,7 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
             except Exception:
                 pass
     if not current:
-        current = queue[0] if queue else None
+        current = queue[0] if len(queue) == 1 else None
 
     def _extract_quota(model_entry):
         if not isinstance(model_entry, dict):
@@ -78,16 +95,8 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
                 pass
         return None, reset_t
 
-    # Determine active account info
-    active_acc = accounts_data.get(current) if isinstance(accounts_data, dict) else {}
-    if not isinstance(active_acc, dict):
-        active_acc = {}
-    q = active_acc.get('apiQuota') if isinstance(active_acc, dict) else {}
-    if not isinstance(q, dict):
-        q = {}
-    models = q.get('models') if isinstance(q, dict) else {}
-    if not isinstance(models, dict):
-        models = {}
+    active_acc = _mapping(accounts_data.get(current))
+    q = _mapping(active_acc.get('apiQuota'))
 
     # Only exact, named window groups establish a duration. Model fractions do not.
     def _extract_account_group_map(account_data):
@@ -106,7 +115,7 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
                 if not isinstance(buckets, list):
                     continue
                 for bucket in buckets:
-                    if not isinstance(bucket, dict):
+                    if _extract_quota(bucket)[0] is None:
                         continue
                     bucket_id = bucket.get('id')
                     bucket_win = bucket.get('window')
@@ -135,206 +144,95 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
                     target_map[name] = entry
         return target_map
 
-    group_map = _extract_account_group_map(active_acc)
-
-    windows = []
-
-    def append_window(label, entry, detail, scope='account'):
-        remaining, reset = _extract_quota(entry)
-        if remaining is None:
-            return False
-        percent = round(remaining * 100.0, 1)
-        windows.append(dict(label=label, used_percent=round(100.0 - percent, 1),
-                            remaining_percent=percent, reset_at=reset,
-                            scope=scope, detail=detail))
-        return True
-
-    # Determine measurement base timestamp for fallback window duration classification
-    base_time = None
-    last_scan = q.get('lastAttemptAt')
-    if isinstance(last_scan, str):
-        try:
-            base_time = datetime.fromisoformat(last_scan.replace('Z', '+00:00'))
-        except Exception:
-            pass
-    if base_time is None:
-        base_time = datetime.now(timezone.utc)
-
-    for family, short_name, weekly_names, model_names, model_detail in (
-        ('Gemini', 'gemini-5h', ('gemini-weekly', 'gemini-1.5-pro-weekly'),
-         ('gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-3.8-flash-tiered', 'gemini-3-flash', 'gemini-3.5-flash-lite'), 'Gemini 2.5 Pro / Flash'),
-        ('Claude', '3p-5h', ('3p-weekly',),
+    # A reset instant cannot identify a period. Use the same readings for the
+    # active card and for each pool member, including explicit zero balances.
+    families = (
+        ('Gemini', ('gemini-5h',), ('gemini-weekly', 'gemini-1.5-pro-weekly'),
+         ('gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-3.8-flash-tiered', 'gemini-3-flash', 'gemini-3.5-flash-lite')),
+        ('Claude', ('3p-5h',), ('3p-weekly',),
          ('claude-sonnet-4-6', 'claude-opus-4-6-thinking', 'claude-sonnet-5-5-high', 'claude-sonnet-5-5-medium',
-          'claude-sonnet-5-5-low', 'claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-low'), 'Claude Sonnet / Opus'),
-    ):
-        h5_entry = group_map.get(short_name)
-        h5_detail = f'{short_name} Bucket'
-        wk_entry = None
-        wk_detail = None
-        for name in weekly_names:
-            if group_map.get(name):
-                wk_entry = group_map.get(name)
-                wk_detail = f'{name} Bucket'
-                break
+          'claude-sonnet-5-5-low', 'claude-opus-5-5-high', 'claude-opus-5-5-medium', 'claude-opus-5-5-low')),
+        ('Argon', (), ('gemini-argon-wtu-weekly',),
+         ('gemini-4-argon-high', 'gemini-4-argon-medium', 'gemini-4-argon-low')),
+    )
 
-        # Fallback to model resetTime if bucket is missing from direct API measurement
-        if h5_entry is None or wk_entry is None:
-            for name in model_names:
-                entry = models.get(name)
-                if _extract_quota(entry)[0] is None:
-                    entry = group_map.get(name)
-                rem, r_str = _extract_quota(entry)
-                if rem is not None:
-                    diff_h = None
-                    if r_str and base_time:
-                        try:
-                            rdt = datetime.fromisoformat(r_str.replace('Z', '+00:00'))
-                            diff_h = (rdt - base_time).total_seconds() / 3600.0
-                        except Exception:
-                            pass
-                    if diff_h is not None and 0 <= diff_h <= 6.5:
-                        if h5_entry is None:
-                            h5_entry = entry
-                            h5_detail = f'{model_detail}'
-                    elif diff_h is not None and diff_h > 6.5:
-                        if wk_entry is None:
-                            wk_entry = entry
-                            wk_detail = f'{model_detail}'
+    def readings(account):
+        groups = _extract_account_group_map(account)
+        models = _mapping(_mapping(account.get('apiQuota')).get('models'))
 
-        has_short = append_window(f'{family} 5시간 한도 (현재 계정)', h5_entry, h5_detail)
-        has_weekly = append_window(f'{family} 주간 한도 (현재 계정)', wk_entry, wk_detail)
-        if not has_short and not has_weekly:
-            for name in model_names:
-                entry = models.get(name)
-                if _extract_quota(entry)[0] is None:
-                    entry = group_map.get(name)
-                if append_window(f'{family} 모델 쿼터 (기간 미확인)', entry, model_detail, 'model'):
-                    break
+        def find(names, sources):
+            for name in names:
+                for source in sources:
+                    remaining, reset = _extract_quota(source.get(name))
+                    if remaining is not None:
+                        return name, round(remaining * 100, 1), reset
+            return None
 
-    # Argon
-    a_entry = group_map.get('gemini-argon-wtu-weekly')
-    a_detail = 'Gemini Argon WTU'
-    if a_entry is None:
-        for name in ('gemini-4-argon-high', 'gemini-4-argon-medium', 'gemini-4-argon-low'):
-            entry = models.get(name) or group_map.get(name)
-            if _extract_quota(entry)[0] is not None:
-                a_entry = entry
-                a_detail = 'Gemini Argon WTU'
-                break
-    append_window('Argon 주간 한도 (현재 계정)', a_entry, a_detail)
+        for family, short, weekly, model_names in families:
+            periods = []
+            for period, names in (('5시간', short), ('주간', weekly)):
+                entry = find(names, (groups,))
+                if entry:
+                    periods.append((period, *entry))
+            if not periods:
+                entry = find(model_names, (models, groups))
+                if entry:
+                    periods.append((None, *entry))
+            yield family, periods
 
-    if current and '@' in current:
-        c_local, _, c_dom = current.partition('@')
-        cur_masked = f'{c_local}@{c_dom[:2]}***'
-    else:
-        cur_masked = current or "미지정"
-    details = [
+    def masked(identity):
+        if not identity:
+            return '미지정'
+        local, sep, domain = identity.partition('@')
+        return (local[:2] + ('***' if len(local) > 2 else '') + '@' + domain[:2] + '***'
+                if sep else safe_text(identity))
+
+    windows, details = [], [
         '5시간·주간 한도는 명시된 기간 버킷만 표시합니다. 모델 쿼터에서 추정하지 않습니다.',
-        safe_text(f'활성 계정: {cur_masked} (풀 총 {len(queue)}개 계정 가용)'),
+        safe_text(f'활성 계정: {masked(current)} (풀 대기열 {len(queue)}개 계정)'),
     ]
-    for email in queue:
-        is_act = (email == current)
-        acc = accounts_data.get(email) if isinstance(accounts_data, dict) else {}
-        acc_dict = acc if isinstance(acc, dict) else {}
-        acc_gm = _extract_account_group_map(acc_dict)
-        raw_api = acc_dict.get('apiQuota')
-        acc_api = raw_api if isinstance(raw_api, dict) else {}
-        raw_models = acc_api.get('models')
-        acc_models = raw_models if isinstance(raw_models, dict) else {}
-        acc_scan = acc_api.get('lastAttemptAt')
-        acc_base_time = None
-        if isinstance(acc_scan, str):
-            try:
-                acc_base_time = datetime.fromisoformat(acc_scan.replace('Z', '+00:00'))
-            except Exception:
-                pass
-        if acc_base_time is None:
-            acc_base_time = base_time
+    has_readings = False
+    for identity in dict.fromkeys([current, *queue]):
+        if not identity:
+            continue
+        active = identity == current
+        parts = []
+        for family, periods in readings(_mapping(accounts_data.get(identity))):
+            labels = []
+            for period, name, percent, reset in periods:
+                has_readings = True
+                labels.append(f"{period or '기간 미확인'} {percent:.1f}%")
+                if active:
+                    label = f'{family} {period} 한도 (현재 계정)' if period else f'{family} 모델 쿼터 (기간 미확인)'
+                    windows.append(dict(label=label, used_percent=round(100 - percent, 1),
+                                        remaining_percent=percent, reset_at=reset,
+                                        scope='account' if period else 'model', detail=name))
+            if labels or family != 'Argon':
+                parts.append(f"{family} [{' · '.join(labels) or '미확인'}]")
+        tag = ' [Active]' if active else ''
+        details.append(safe_text(f'{masked(identity)}{tag} · ' + ' · '.join(parts)))
 
-        # 1) Gemini: 5h bucket, weekly bucket, and fallback model
-        g_5h_e = acc_gm.get('gemini-5h')
-        g_wk_e = acc_gm.get('gemini-weekly') or acc_gm.get('gemini-1.5-pro-weekly')
-        g_entry = (acc_models.get('gemini-2.5-pro') or acc_models.get('gemini-2.5-flash')
-                   or acc_models.get('gemini-3.8-flash-tiered') or acc_models.get('gemini-3-flash')
-                   or acc_gm.get('gemini-2.5-pro') or acc_gm.get('gemini-2.5-flash')
-                   or acc_gm.get('gemini-3.8-flash-tiered') or acc_gm.get('gemini-3-flash'))
-
-        # 2) Claude: 5h bucket, weekly bucket, and fallback model
-        c_5h_e = acc_gm.get('3p-5h')
-        c_wk_e = acc_gm.get('3p-weekly')
-        c_entry = (acc_models.get('claude-sonnet-4-6') or acc_models.get('claude-opus-4-6-thinking')
-                   or acc_models.get('claude-sonnet-5-5-high') or acc_models.get('claude-sonnet-5-5-medium')
-                   or acc_models.get('claude-sonnet-5-5-low') or acc_models.get('claude-opus-5-5-high')
-                   or acc_gm.get('claude-sonnet-4-6') or acc_gm.get('claude-opus-4-6-thinking')
-                   or acc_gm.get('claude-sonnet-5-5-high') or acc_gm.get('claude-opus-5-5-high'))
-
-        # 3) Argon WTU
-        a_wk_e = acc_gm.get('gemini-argon-wtu-weekly')
-        a_entry = (acc_models.get('gemini-4-argon-high') or acc_models.get('gemini-4-argon-medium')
-                   or acc_models.get('gemini-4-argon-low') or acc_gm.get('gemini-4-argon-high')
-                   or acc_gm.get('gemini-4-argon-medium') or acc_gm.get('gemini-4-argon-low'))
-
-        def _fmt_quota(h5_e, wk_e, mod_e):
-            h5_r, _ = _extract_quota(h5_e)
-            wk_r, _ = _extract_quota(wk_e)
-            mod_r, mod_reset = _extract_quota(mod_e)
-            if h5_r is None or wk_r is None:
-                if mod_r is not None and mod_reset and acc_base_time:
-                    try:
-                        rdt = datetime.fromisoformat(mod_reset.replace('Z', '+00:00'))
-                        diff_h = (rdt - acc_base_time).total_seconds() / 3600.0
-                        if 0 <= diff_h <= 6.5:
-                            if h5_r is None: h5_r = mod_r
-                        elif diff_h > 6.5:
-                            if wk_r is None: wk_r = mod_r
-                    except Exception:
-                        pass
-                elif mod_r is not None and h5_r is None and wk_r is None:
-                    h5_r = mod_r
-            if h5_r is not None and wk_r is not None:
-                return f'5시간 {(h5_r * 100):.1f}% · 주간 {(wk_r * 100):.1f}%'
-            if h5_r is not None:
-                return f'5시간 {(h5_r * 100):.1f}%'
-            if wk_r is not None:
-                return f'주간 {(wk_r * 100):.1f}%'
-            return '100.0%'
-
-        g_str = _fmt_quota(g_5h_e, g_wk_e, g_entry)
-        c_str = _fmt_quota(c_5h_e, c_wk_e, c_entry)
-
-        argon_part = ''
-        a_wk_r, _ = _extract_quota(a_wk_e)
-        a_mod_r, _ = _extract_quota(a_entry)
-        if a_wk_r is not None:
-            argon_part = f' · Argon 주간 {(a_wk_r * 100):.1f}%'
-        elif a_mod_r is not None:
-            argon_part = f' · Argon {(a_mod_r * 100):.1f}%'
-
-        act_tag = ' [Active]' if is_act else ''
-        if '@' in email:
-            local_part, _, domain_part = email.partition('@')
-            masked_id = f'{local_part}@{domain_part[:2]}***'
-        else:
-            masked_id = email
-        details.append(safe_text(f'{masked_id}{act_tag} · Gemini [{g_str}] · Claude [{c_str}]{argon_part}'))
-
-    interval_min = q.get('intervalMinutes')
-    if interval_min is not None:
-        details.append(safe_text(f'동기화 주기: {interval_min}분 (Jitter 적용) · 60분±30분 (30~90분 간격)'))
+    interval = q.get('intervalMinutes')
+    if type(interval) in (int, float) and 0 < interval <= 1440:
+        details.append(f'동기화 주기: {interval}분')
 
     # Local 7-day session usage for Google/antigravity account if state.db exists
+    has_usage = False
     try:
         from usage_core import open_readonly, collect_state_homes
         from contextlib import closing
         target_home = Path(home) if home is not None else Path.home() / '.hermes'
         state_homes = collect_state_homes(target_home)
         tot_cnt, tot_in, tot_out = 0, 0, 0
+        deadline = time.monotonic() + 3
         cutoff_7d = time.time() - 7 * 86400
         for sh in state_homes:
             db_path = sh / 'state.db'
+            if time.monotonic() >= deadline:
+                break
             if db_path.is_file():
                 try:
-                    with closing(open_readonly(db_path)) as con:
+                    with closing(open_readonly(db_path, deadline=deadline)) as con:
                         row = con.execute('''
                             SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens)
                             FROM sessions
@@ -348,9 +246,13 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
                 except Exception:
                     pass
         if tot_cnt:
-            details.append(safe_text(f'로컬 최근 7일 사용: 호출 {tot_cnt}회 · 입력 {tot_in:,} tokens · 출력 {tot_out:,} tokens'))
+            has_usage = True
+            details.append(safe_text(f'로컬 최근 7일 사용: 세션 {tot_cnt}개 · 입력 {tot_in:,} tokens · 출력 {tot_out:,} tokens'))
     except Exception:
         pass
+
+    if not has_readings and not has_usage:
+        return unavailable('antigravity-oauth')
 
     last_scan = q.get('lastAttemptAt')
     fetched_epoch = time.time()
@@ -379,7 +281,7 @@ def collect_accounts(providers, *, home=None, fetch=None, budget=22) -> dict[str
     from functools import partial
     fetch_func = fetch or (partial(fetch_one, home=home) if home is not None else fetch_one)
     normalized = {('antigravity-oauth' if str(p) in ANTIGRAVITY_ALIASES else str(p)) for p in providers if p}
-    names = sorted(normalized)[:64]
+    names = sorted(normalized, key=lambda n: (n not in SUPPORTED, n))[:64]
     executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix='usage-account')
     futures = {executor.submit(contextvars.copy_context().run, fetch_func, name): name for name in names}
     done, pending = wait(futures, timeout=budget)

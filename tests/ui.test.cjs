@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
 const base = path.resolve(__dirname, '..');
-const core = process.env.HERMES_CORE_DIR || path.resolve(base, '../../hermes-agent');
+const core = process.env.HERMES_CORE_DIR || base;
 const req = createRequire(path.join(core, 'package.json'));
 const React = req('react');
 const { createRoot } = req('react-dom/client');
@@ -44,9 +44,9 @@ function text(ui) { return ui.container.textContent; }
 function button(ui, label) { return [...ui.container.querySelectorAll('button')].find(b => b.textContent.includes(label)); }
 async function click(ui, label) { await act(async () => button(ui, label).click()); await flush(); }
 function deferred() { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; }
-function loadDashboard(fetcher) {
+function loadDashboard(fetcher, timeout = setTimeout) {
   const registrations = [], slots = [], timers = new Map(); let id = 0;
-  const context = vm.createContext({ window: { __HERMES_PLUGIN_SDK__: { React, fetchJSON: fetcher }, __HERMES_PLUGINS__: { register: (...args) => registrations.push(args), registerSlot: (...args) => slots.push(args) } }, console, URL, AbortController, setInterval: (fn, ms) => { timers.set(++id, { fn, ms }); return id; }, clearInterval: id => timers.delete(id), setTimeout, clearTimeout });
+  const context = vm.createContext({ window: { __HERMES_PLUGIN_SDK__: { React, fetchJSON: fetcher }, __HERMES_PLUGINS__: { register: (...args) => registrations.push(args), registerSlot: (...args) => slots.push(args) } }, console, URL, AbortController, setInterval: (fn, ms) => { timers.set(++id, { fn, ms }); return id; }, clearInterval: id => timers.delete(id), setTimeout: timeout, clearTimeout });
   vm.runInContext(fs.readFileSync(path.join(base, 'dashboard/dist/index.js'), 'utf8'), context);
   return { Page: registrations[0]?.[1], registrations, slots, timers };
 }
@@ -134,7 +134,7 @@ test('dashboard ignores late filter results, aborts on cleanup and prevents poll
 test('desktop filters, refresh and profile/connection changes discard late responses', async () => {
   const pending = [], calls = [];
   const d = loadDesktop(p => {
-    calls.push(p); if (p === '/accounts') return Promise.resolve(accounts());
+    calls.push(p); if (p.startsWith('/accounts')) return Promise.resolve(accounts());
     const request = deferred(); pending.push(request); return request.promise;
   });
   const ui = await mount(d.Page, true);
@@ -276,6 +276,9 @@ test('both surfaces provide scoped responsive hierarchy without hiding financial
       assert.equal(styles.length, 1, 'one constant stylesheet, not per-row styles');
       const css = styles[0].textContent;
       for (const token of ['--ui-text-primary', '--ui-text-secondary', '--ui-stroke-secondary', '--ui-accent', '--color-foreground', '--vscode-foreground']) assert.ok(css.includes(token));
+      // Hermes Teal on a light OS defines card-foreground, but no color-foreground.
+      assert.match(css, /--up-text:.*var\(--color-card-foreground, currentColor\)/);
+      assert.doesNotMatch(css, /CanvasText/);
       assert.match(css, /font-family:\s*inherit/);
       assert.match(css, /font-variant-numeric:\s*tabular-nums/);
       assert.match(css, /:focus-visible/);
@@ -450,4 +453,65 @@ test('partial values, ambiguous timing and missing distinct sessions stay explic
       assert.match(text(ui), /참고값 · 여러 경로가 섞인 측정/);
     } finally { await ui.close(); }
   }
+});
+
+test('manual refresh bypasses both worker caches and application errors retain only real previous data', async () => {
+  for (const desktop of [true, false]) {
+    const calls = [];
+    let fail = false;
+    const fetcher = async path => {
+      calls.push(path);
+      if (fail) return { status: 'error', error: '잠시 후 다시 조회' };
+      return path.includes('/summary') ? summary() : accounts();
+    };
+    const d = desktop ? loadDesktop(fetcher) : loadDashboard(fetcher);
+    const ui = await mount(d.Page, desktop);
+    try {
+      assert.ok(calls.every(path => !path.includes('refresh=')));
+      fail = true;
+      await click(ui, '새로고침');
+      assert.ok(calls.some(path => path.endsWith('/summary?days=30&refresh=true')));
+      assert.ok(calls.some(path => path.endsWith('/accounts?refresh=true')));
+      assert.match(text(ui), /잠시 후 다시 조회/);
+      assert.match(text(ui), /마지막 데이터 표시/);
+      assert.match(text(ui), /working-provider/);
+      assert.match(text(ui), /API 호출 3/);
+      await click(ui, '7일');
+      assert.doesNotMatch(text(ui), /API 호출 3|표시할 모델이 없습니다/);
+      assert.doesNotMatch(ui.container.querySelector('[role="alert"]').textContent, /마지막 데이터 표시/);
+    } finally { await ui.close(); }
+  }
+});
+
+test('partial pricing within a provider remains partial on both surfaces', async () => {
+  for (const desktop of [true, false]) {
+    const s = summary();
+    Object.assign(s.models[0], {api_value_partial: true, api_value_usd: 1, pricing_basis: 'multiple'});
+    const fetcher = async p => p.includes('/summary') ? s : accounts();
+    const d = desktop ? loadDesktop(fetcher) : loadDashboard(fetcher);
+    const ui = await mount(d.Page, desktop);
+    try {
+      assert.match(text(ui), /가격 미확인 모델 1개/);
+      assert.match(text(ui), /API 환산 부분 합계 \$1\.00/);
+      assert.match(text(ui), /변형별 단가 합산/);
+    } finally { await ui.close(); }
+  }
+});
+
+test('dashboard releases a stalled refresh even if the host ignores AbortSignal', async () => {
+  const timers = [];
+  let hung = true;
+  const d = loadDashboard(async p => p.includes('/summary') ? (hung ? deferred().promise : summary()) : accounts(),
+    (fn, ms) => { timers.push({ fn, ms }); return 0; });
+  const ui = await mount(d.Page);
+  try {
+    assert.equal(timers[0].ms, 45000);
+    await act(async () => timers[0].fn());
+    assert.match(text(ui), /시간이 초과/);
+    assert.equal(button(ui, '새로고침').disabled, false);
+    hung = false;
+    await click(ui, '새로고침');
+    assert.match(text(ui), /API 호출 3/);
+    assert.doesNotMatch(text(ui), /조회 오류/);
+  } finally { await ui.close(); }
 });

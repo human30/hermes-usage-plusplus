@@ -60,8 +60,9 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(result['schema_version'], 1)
         path = Path(result['report_path'])
         self.assertEqual(path, (self.home / 'cache' / 'usage-plus' / 'coverage.json').resolve())
-        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+        if os.name == 'posix':
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
         stored = json.loads(path.read_text())
         self.assertEqual(stored['missing'], result['missing'])
         self.assertFalse(stored['complete'])

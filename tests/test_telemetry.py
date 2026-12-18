@@ -93,6 +93,39 @@ class TelemetryTests(unittest.TestCase):
             res = read_timing(home, 999)
             self.assertEqual(res, {})
 
+    def test_invalid_measurements_cannot_overflow_or_stop_the_writer(self):
+        from telemetry import make_record
+        sample = dict(session_id='s', api_request_id='r', started_at=1, api_duration=1,
+                      usage={'output_tokens': 0})
+        for key in ('started_at', 'api_duration'):
+            for value in (True, 10**500, float('inf'), float('nan')):
+                self.assertIsNone(make_record({**sample, key: value}))
+        for tokens in (True, -1, 2**63, 1.2):
+            self.assertIsNone(make_record({**sample, 'usage': {'output_tokens': tokens}}))
+
+    def test_batch_writes_once_per_profile_and_prunes_to_the_exact_limit(self):
+        import queue
+        import sqlite3
+        from contextlib import closing
+        from unittest.mock import patch
+        import telemetry
+        batch = queue.Queue()
+        with tempfile.TemporaryDirectory() as directory:
+            first, second = Path(directory), Path(directory) / 'other'
+            second.mkdir()
+            for home in (first, second):
+                for index in (0, 1, 2, 3, 3):
+                    batch.put((home, ('s', str(index), 'vendor', 'm', 1, 2, 42)))
+            with patch.object(telemetry, '_QUEUE', batch), patch.object(telemetry, 'MAX_RECORDS', 3), \
+                    patch.object(telemetry, '_save_batch', wraps=telemetry._save_batch) as store:
+                telemetry._drain_batch()
+                self.assertEqual(store.call_count, 2)
+                self.assertEqual(batch.unfinished_tasks, 0)
+            for home in (first, second):
+                with closing(sqlite3.connect(home / 'cache/usage-plus/metrics.db')) as con:
+                    self.assertEqual(con.execute('SELECT request_id FROM timing ORDER BY rowid').fetchall(),
+                                     [('1',), ('2',), ('3',)])
+
     def test_plugin_registers_only_observer_hooks(self):
         self.assertTrue((ROOT/'__init__.py').exists(), 'plugin entry missing')
         spec=importlib.util.spec_from_file_location('usage_plus_test',ROOT/'__init__.py',submodule_search_locations=[str(ROOT)])

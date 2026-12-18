@@ -204,8 +204,47 @@ class AccountsTests(unittest.TestCase):
                 res = accounts.fetch_one('antigravity-oauth', home=profile_dir)
                 self.assertEqual(res['status'], 'ok')
                 details = res.get('details') or []
-                self.assertTrue(any('호출 1회 · 입력 500 tokens · 출력 50 tokens' in str(d) for d in details))
+                self.assertTrue(any('세션 1개 · 입력 500 tokens · 출력 50 tokens' in str(d) for d in details))
 
+
+    def test_current_hermes_keeps_other_adapters_independent_of_nous(self):
+        from unittest.mock import Mock, patch
+        import accounts
+        facade = SimpleNamespace(fetch_account_usage=Mock(return_value=None))
+        nous = SimpleNamespace(_fetch_portal_account=Mock(return_value={}),
+                               build_nous_credits_snapshot=Mock(return_value=None))
+        with patch.dict(sys.modules, {'agent.account_usage': facade, 'agent.account_usage_nous': nous}):
+            self.assertEqual(accounts.fetch_one('anthropic')['status'], 'unavailable')
+            facade.fetch_account_usage.assert_called_once_with('anthropic', read_only=True)
+            self.assertEqual(accounts.fetch_one('nous')['status'], 'unavailable')
+            nous._fetch_portal_account.assert_called_once_with(8, stored_token_only=True)
+
+    def test_model_resets_never_imply_period_or_full_unused_allowance(self):
+        for hour in (1, 18):
+            result = self.pool_view({'apiQuota': {
+                'lastAttemptAt': '2026-01-01T00:00:00Z',
+                'models': {name: {'remainingFraction': 0.28, 'resetTime': f'2026-01-01T{hour:02d}:00:00Z'}
+                           for name in ('gemini-3.8-flash-tiered', 'gemini-4-argon-high')}}})
+            self.assertEqual(len(result['windows']), 2)
+            for window in result['windows']:
+                self.assertEqual(window['scope'], 'model')
+                self.assertIn('기간 미확인', window['label'])
+            line = next(line for line in result['details'] if '[Active]' in line)
+            self.assertIn('28.0%', line)
+            self.assertNotIn('100.0%', line)
+            self.assertNotIn('5시간', line)
+            self.assertNotIn('주간', line)
+            self.assertIn('Claude [미확인]', line)
+
+    def test_pool_without_measured_quota_or_usage_is_unavailable(self):
+        self.assertEqual(self.pool_view({})['status'], 'unavailable')
+
+    def test_many_unsupported_names_cannot_displace_known_adapters(self):
+        import accounts
+        out = accounts.collect_accounts(['unsupported'] + [f'a{i}' for i in range(100)] + ['openrouter'],
+                                        fetch=lambda name: accounts.unavailable(name))
+        self.assertIn('openrouter', {item['provider'] for item in out['accounts']})
+        self.assertLessEqual(len(out['accounts']), 64)
 
     def test_pool_accounts_details_show_both_5h_and_weekly_quotas(self):
         result = self.pool_view({

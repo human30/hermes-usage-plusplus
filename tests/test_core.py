@@ -391,6 +391,11 @@ class ProfileAggregationTests(unittest.TestCase):
             self.assertEqual(cache.get('k', summary)['totals']['api_calls'], 3)
             (home / 'state.db').write_bytes(b'corrupt' * 512)
             self.assertEqual(summary()['status'], 'error')
+            # Another, brand-new profile must not turn this failure into a zero.
+            empty = home / 'profiles' / 'unused'
+            empty.mkdir(parents=True)
+            (empty / 'state.db').touch()
+            self.assertEqual(summary()['status'], 'error')
             stale = cache.get('k', summary, ttl=0)
             self.assertEqual(stale['status'], 'stale')
             self.assertEqual(stale['totals']['api_calls'], 3)

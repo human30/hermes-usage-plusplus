@@ -31,7 +31,14 @@ export function App() {
     return registeredPage;
   }, []);
 
-  return PluginPage ? <PluginPage /> : null;
+  return (
+    <>
+      <aside className="px-5 pt-3 text-xs text-[var(--ui-text-secondary)]">
+        Usage+ 미리보기 · 예시 데이터
+      </aside>
+      {PluginPage ? <PluginPage /> : <p role="alert">Usage+ 화면을 불러오지 못했습니다.</p>}
+    </>
+  );
 }
 
 export default App;

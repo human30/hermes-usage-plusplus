@@ -9,18 +9,22 @@ import time
 from functools import partial
 from pathlib import Path
 
-PRICING_NOTICE = '가격표는 매일 자동 갱신합니다. 단가 미확인 모델은 환산 합계에서 제외합니다.'
+PRICING_NOTICE = '가격표는 예약 작업이 설정된 환경에서 매일 갱신합니다. 단가 미확인 모델은 환산 합계에서 제외합니다.'
 
 
-def _bind(home):
+def _bind(home, *, credentials):
     from hermes_constants import set_hermes_home_override
     set_hermes_home_override(home)
+    if not credentials:
+        return
     from agent.secret_scope import build_profile_secret_scope, set_secret_scope
     set_secret_scope(build_profile_secret_scope(home), profile_home=str(home))
 
 
 def summary(home, days):
     from usage_core import build_summary, reference_price
+    now = time.time()
+    days = max(1, min(365, int(days)))
     native_lookup = None
     try:
         from pricing_catalog import PriceSnapshot
@@ -32,11 +36,11 @@ def summary(home, days):
     except ImportError:
         lookup = reference_price
         pricing = {'status':'unavailable', 'reason':'가격 자동 갱신 모듈이 없습니다.'}
-    result = build_summary(home, days, price_lookup=lookup, native_price_lookup=native_lookup)
+    result = build_summary(home, days, now=now, price_lookup=lookup, native_price_lookup=native_lookup)
     result['pricing'] = pricing
     from telemetry import read_timing
     try:
-        timings = read_timing(home, time.time()-days*86400)
+        timings = read_timing(home, now-days*86400, warnings=result['warnings'])
         # Same model measured on other routes: an explicitly labelled reference only.
         # No provider-wide or global averages, and no invented defaults: an
         # unmeasured model keeps avg_tps/avg_latency_s = None.
@@ -72,19 +76,22 @@ def summary(home, days):
 
 
 def accounts(home):
-    from accounts import collect_accounts
+    from accounts import ANTIGRAVITY_ALIASES, SUPPORTED, collect_accounts
     from hermes_cli.config import load_config_readonly
     from usage_core import open_readonly
     from contextlib import closing
     config = load_config_readonly() or {}
     providers = {'nous','openai-codex','anthropic','openrouter','opencode-go'}
-    providers.update((config.get('providers') or {}).keys())
+    configured = config.get('providers') if isinstance(config, dict) else None
+    if isinstance(configured, dict):
+        providers.update(configured)
     try:
         with closing(open_readonly(home/'state.db')) as con:
             providers.update(row[0] for row in con.execute('SELECT DISTINCT billing_provider FROM session_model_usage LIMIT 64') if row[0])
     except Exception:
         pass  # Existing account adapters remain useful without a session database.
-    return collect_accounts(providers, home=home)
+    # Unknown names have no adapter. Avoid creating futures for arbitrary route IDs.
+    return collect_accounts(providers & (SUPPORTED | ANTIGRAVITY_ALIASES), home=home)
 
 
 def main():
@@ -93,9 +100,20 @@ def main():
     parser.add_argument('--home',type=Path)
     parser.add_argument('--days',type=int,default=30)
     args=parser.parse_args()
-    from hermes_constants import get_hermes_home
-    home=args.home or Path(get_hermes_home())
-    _bind(home)
+    home = args.home
+    if home is None:
+        from hermes_constants import get_hermes_home
+        home = Path(get_hermes_home())
+    # Local SQL and public catalog operations also work with plain Python.
+    # Account queries always require Hermes' profile and credential bindings.
+    if args.kind == 'accounts':
+        _bind(home, credentials=True)
+    else:
+        try:
+            _bind(home, credentials=False)
+        except ModuleNotFoundError as exc:
+            if exc.name != 'hermes_constants':
+                raise
     if args.kind=='summary': return summary(home,max(1,min(365,args.days)))
     if args.kind=='accounts': return accounts(home)
     from pricing_catalog import refresh_prices, status
@@ -113,7 +131,11 @@ if __name__=='__main__':
             result=main()
     except Exception as exc:
         result={'status':'error','fetched_at':time.time(),'error':'조회 실패 ('+type(exc).__name__+')', 'warnings':[]}
-    stream.write(json.dumps(result,ensure_ascii=True,allow_nan=False)+'\n')
+    try:
+        payload = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+    except (ValueError, TypeError, OverflowError):
+        payload = json.dumps({'status': 'error', 'error': '잘못된 조회 데이터입니다.'})
+    stream.buffer.write(payload.encode('utf-8', errors='backslashreplace') + b'\n')
     stream.flush()
     # Account futures can outlive their provider timeout. A one-shot process owns them,
     # so exit after publishing partial results instead of waiting for an SDK's stuck thread.
