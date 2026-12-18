@@ -100,9 +100,20 @@ def main():
     parser.add_argument('--home',type=Path)
     parser.add_argument('--days',type=int,default=30)
     args=parser.parse_args()
-    from hermes_constants import get_hermes_home
-    home=args.home or Path(get_hermes_home())
-    _bind(home, credentials=args.kind == 'accounts')
+    home = args.home
+    if home is None:
+        from hermes_constants import get_hermes_home
+        home = Path(get_hermes_home())
+    # Local SQL and public catalog operations also work with plain Python.
+    # Account queries always require Hermes' profile and credential bindings.
+    if args.kind == 'accounts':
+        _bind(home, credentials=True)
+    else:
+        try:
+            _bind(home, credentials=False)
+        except ModuleNotFoundError as exc:
+            if exc.name != 'hermes_constants':
+                raise
     if args.kind=='summary': return summary(home,max(1,min(365,args.days)))
     if args.kind=='accounts': return accounts(home)
     from pricing_catalog import refresh_prices, status
@@ -120,7 +131,11 @@ if __name__=='__main__':
             result=main()
     except Exception as exc:
         result={'status':'error','fetched_at':time.time(),'error':'조회 실패 ('+type(exc).__name__+')', 'warnings':[]}
-    stream.write(json.dumps(result,ensure_ascii=True,allow_nan=False)+'\n')
+    try:
+        payload = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+    except (ValueError, TypeError, OverflowError):
+        payload = json.dumps({'status': 'error', 'error': '잘못된 조회 데이터입니다.'})
+    stream.buffer.write(payload.encode('utf-8', errors='backslashreplace') + b'\n')
     stream.flush()
     # Account futures can outlive their provider timeout. A one-shot process owns them,
     # so exit after publishing partial results instead of waiting for an SDK's stuck thread.

@@ -6,6 +6,19 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 class IsolationTests(unittest.TestCase):
+    def setUp(self):
+        # Unit tests only mock the process environment boundary when running
+        # outside Hermes. A bundled-runtime run exercises the real integration.
+        if importlib.util.find_spec('hermes_constants') is None:
+            from types import SimpleNamespace
+            from unittest.mock import patch
+            modules = patch.dict(sys.modules, {
+                'hermes_constants': SimpleNamespace(__file__=__file__, get_hermes_home=Path.cwd),
+                'tools.environments.local': SimpleNamespace(served_profile_child_env=lambda **kw: {}),
+            })
+            modules.start()
+            self.addCleanup(modules.stop)
+
     def test_worker_crash_and_timeout_are_bounded_sanitized(self):
         self.assertIsNotNone(importlib.util.find_spec('bridge'), 'isolated bridge missing')
         from bridge import run_child

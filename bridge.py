@@ -107,10 +107,7 @@ def run_child(command, *, timeout: float=30, env=None, scratch=None):
     Worker code is trusted, not a sandbox. The process boundary contains normal
     Python crashes and blocking I/O; it does not impose OS CPU/RAM limits.
     """
-    scratch = scratch or os.environ.get('TMPDIR')
-    if not scratch:
-        from hermes_constants import get_hermes_home
-        scratch = str(get_hermes_home() / 'cache' / 'scratch')
+    scratch = scratch or tempfile.gettempdir()
     spool_dir = scratch
     try:
         Path(scratch).mkdir(parents=True, exist_ok=True)
