@@ -9,5 +9,5 @@ Type=oneshot
 UMask=0077
 Environment=PYTHONUNBUFFERED=1
 # The interpreter and plugin paths are rendered by scripts/install-schedule.sh.
-ExecStart=@PYTHON@ @PLUGIN@/pricing_maintenance.py --all-homes --json
+ExecStart=@COMMAND@ --all-homes --json
 TimeoutStartSec=900

@@ -20,7 +20,7 @@ done
 
 [ -n "${PYTHON}" ] && [ -x "${PYTHON}" ] || { echo "python3 not found; pass --python" >&2; exit 2; }
 case "${AT}" in
-    [0-2][0-9]:[0-5][0-9]) ;;
+    [01][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]) ;;
     *) echo "--at must be HH:MM" >&2; exit 2 ;;
 esac
 [ -f "${PLUGIN_DIR}/pricing_maintenance.py" ] || { echo "not a usage-plus checkout: ${PLUGIN_DIR}" >&2; exit 2; }
@@ -33,19 +33,32 @@ TMP_SERVICE=$(mktemp "${UNIT_DIR}/.usage-plus-prices.service.XXXXXX")
 TMP_TIMER=$(mktemp "${UNIT_DIR}/.usage-plus-prices.timer.XXXXXX")
 trap 'rm -f "${TMP_SERVICE}" "${TMP_TIMER}"' EXIT INT HUP TERM
 
-# Refuse to overwrite a unit that belongs to something else. The service names
-# this checkout; the timer only names the service it drives.
-if [ -f "${SERVICE}" ] && ! grep -qF -- "${PLUGIN_DIR}" "${SERVICE}"; then
-    echo "refusing to overwrite foreign unit: ${SERVICE}" >&2
-    exit 1
-fi
-if [ -f "${TIMER}" ] && ! grep -qF -- "Unit=usage-plus-prices.service" "${TIMER}"; then
-    echo "refusing to overwrite foreign unit: ${TIMER}" >&2
-    exit 1
-fi
+# Quote paths as systemd arguments, including literal specifiers and dollars.
+"${PYTHON}" - "${PLUGIN_DIR}" "${SERVICE}" "${TIMER}" "${TMP_SERVICE}" "${PYTHON}" <<'PYTHON'
+from pathlib import Path
+import sys
 
-sed -e "s#@PYTHON@#${PYTHON}#g" -e "s#@PLUGIN@#${PLUGIN_DIR}#g" \
-    "${PLUGIN_DIR}/scripts/systemd/usage-plus-prices.service" > "${TMP_SERVICE}"
+root, service, timer, output, python = map(Path, sys.argv[1:])
+
+def quote(path):
+    text = str(path)
+    if not path.is_absolute() or any(ord(c) < 32 for c in text):
+        raise SystemExit('expected an absolute path without control characters')
+    escaped = text.replace(chr(92), chr(92) * 2).replace('"', chr(92) + '"')
+    return '"' + escaped.replace('%', '%%').replace('$', '$$') + '"'
+
+script = root / 'pricing_maintenance.py'
+if service.exists():
+    commands = [line for line in service.read_text().splitlines() if line.startswith('ExecStart=')]
+    if len(commands) != 1 or not any(commands[0].endswith(f' {path} --all-homes --json')
+                                     for path in (str(script), quote(script))):
+        raise SystemExit(f'refusing to overwrite foreign unit: {service}')
+if timer.exists() and 'Unit=usage-plus-prices.service' not in timer.read_text().splitlines():
+    raise SystemExit(f'refusing to overwrite foreign unit: {timer}')
+
+template = (root / 'scripts/systemd/usage-plus-prices.service').read_text()
+output.write_text(template.replace('@COMMAND@', quote(python.absolute()) + ' ' + quote(script)))
+PYTHON
 sed -e "s#@AT@#${AT}#g" \
     "${PLUGIN_DIR}/scripts/systemd/usage-plus-prices.timer" > "${TMP_TIMER}"
 chmod 0644 "${TMP_SERVICE}" "${TMP_TIMER}"
@@ -53,10 +66,8 @@ mv "${TMP_SERVICE}" "${SERVICE}"
 mv "${TMP_TIMER}" "${TIMER}"
 trap - EXIT INT HUP TERM
 
-systemctl --user daemon-reload
 if [ "${ENABLE}" -eq 1 ]; then
+    systemctl --user daemon-reload
     systemctl --user enable --now usage-plus-prices.timer
-else
-    systemctl --user enable usage-plus-prices.timer
+    systemctl --user list-timers usage-plus-prices.timer --no-pager
 fi
-systemctl --user list-timers usage-plus-prices.timer --no-pager
