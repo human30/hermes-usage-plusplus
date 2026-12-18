@@ -71,6 +71,15 @@ hermes plugins doctor usage-plus
 
 웹 Dashboard는 새로고침하면 Usage/Analytics 상단과 Usage+ 탭에서 사용할 수 있습니다. Desktop 메뉴가 안 보이면 Plugins 화면에서 **Rescan**이 제공될 때 다시 검색한 뒤 Usage+ 상세 화면을 확인하세요. 플러그인 활성화는 앱/gateway 전체 재시작 없이 가능합니다.
 
+## Google Antigravity 할당량
+
+Agent가 실행되는 기기에서 Google Antigravity CLI에 로그인한 상태로 `agy usage --json`을 실행할 수 있으면 Usage+가 해당 계정의 할당량을 조회합니다. Hermes에서 아직 모델을 사용하지 않은 경우에도 **새로고침**을 누르면 **Google Antigravity** 카드가 나타납니다. Gemini와 Claude·GPT의 5시간 한도와 주간 한도는 각각 표시합니다. 초기화 시각을 받지 못한 항목은 **미확인**으로 남깁니다.
+
+- 로그인 상태는 `~/.gemini/antigravity-cli/antigravity-oauth-token` 파일의 존재로 감지합니다. CLI가 인증과 Google 조회를 처리합니다. Usage+는 이 조회를 위해 토큰을 복사하거나 모델에 프롬프트를 보내지 않습니다.
+- 실행 파일은 `~/.local/bin/agy`(Windows에서는 `agy.exe`) 또는 macOS와 Linux의 `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`에서 찾습니다. 계정 결과는 5분간 재사용하며 수동 새로고침에서는 다시 조회합니다.
+- `~/.local/state/agy-pool/state.json`이 있는 기기는 기존 풀 정보를 우선합니다. 풀과 별도 CLI의 로그인 계정을 섞지 않습니다. 원격 서버에 연결했다면 원격 Agent의 계정 정보가 표시됩니다.
+- 이 카드는 Antigravity의 모델별 사용 한도를 다룹니다. Google AI Studio의 프로젝트별 API 한도나 Google 계정 저장 공간을 포함하지 않습니다. [Google의 모델 할당량 안내](https://antigravity.google/docs/cli/commands/usage/)에서 기준을 확인할 수 있습니다.
+
 ## 공식 가격표 초기화 및 수동 갱신
 
 Agent가 설치된 기기에서 플러그인 디렉터리로 이동해 실행합니다. macOS와 Linux에서는 환경에 따라 `python3`을 사용하세요.
@@ -132,7 +141,7 @@ Get-ScheduledTaskInfo -TaskName Hermes_UsagePlus_Prices
 - 속도는 첫 토큰 대기까지 포함하며 순수 decode 속도가 아닙니다. 속도는 provider/model 전체 표본 기준이며 billing mode별 측정이 아닙니다. 제공자별 상세 행에서 각 제공자의 측정값을 확인할 수 있습니다.
 - 과거 캐시 0은 미보고일 수 있어 0%로 단정하지 않습니다. 과거 속도를 소급 생성하지 않습니다.
 - DeepSeek 원제공자 환산은 **PEAK 단가 기준 참고액**입니다. 사용 시간대·중국 공휴일을 소급 적용한 실제 청구액이 아닙니다. 날짜 없는 V4.1-Flash는 현재 공식 표의 같은 generation 참고 단가를 사용하며, 다른 날짜·generation 모델로 임의 치환하지 않습니다.
-- 계정 adapter: Nous, OpenAI Codex, Anthropic, OpenRouter, OpenCode Go. 실제 가용성은 인증과 서비스 응답에 따라 다릅니다. 현재 선택된 credential 기준이며 모든 계정 pool을 합산하지 않습니다.
+- 계정 adapter: Nous, OpenAI Codex, Anthropic, OpenRouter, OpenCode Go, Google Antigravity. 실제 가용성은 인증과 서비스 응답에 따라 다릅니다. 현재 선택된 credential 기준이며 모든 계정 pool을 합산하지 않습니다.
 - Antigravity (`agy-gw`)는 로컬 pool 상태만 읽습니다. `gemini-5h`/`3p-5h`와 `gemini-weekly`/`3p-weekly` 등 명시된 버킷의 잔여량·reset을 각각 표시합니다. 모델별 쿼터를 5시간·주간 값으로 복제하지 않으며, 기간 정보가 없으면 **모델 쿼터 (기간 미확인)**로 표시합니다. 로컬 cache에 없는 기간별 한도를 얻기 위한 추가 네트워크 조회는 하지 않습니다.
 - Infron, Hive 등 검증된 balance adapter가 없는 서비스의 계정 카드는 표시하지 않습니다. 사용량 행 자체는 보존합니다. 공식 단가로 API 참고액만 계산하며 실제 청구액은 바꾸지 않습니다. 가격표·모델 대응·필수 cache 단가가 확인되지 않으면 환산 합계에서 제외합니다.
 
@@ -142,7 +151,7 @@ API handler는 async이며 SQL·계정 HTTP 요청은 별도 일회성 Python �
 
 원본 `state.db`는 읽기 전용이며 메시지 본문을 검색하지 않습니다. 별도 `cache/usage-plus/metrics.db`에는 session/request 식별자, 모델/provider, 시간·token 숫자만 기록합니다. prompt/response/URL/key는 저장하지 않습니다. 기록을 프로필별로 모아 쓰고 DB당 최근 표본을 최대 50,000개까지 보관합니다.
 
-공개 저장소에는 소스·문서·합성 테스트 데이터만 포함합니다. 사용자의 인증 파일, 대화 DB, 실제 사용량·잔액 응답, 가격 캐시, 로그, 백업은 포함하지 않습니다. 실행 시 사용자 데이터는 각 설치 환경에서 처리하며, 공식 가격 문서 조회와 기존 Hermes 계정 adapter의 서비스 조회 외에 개발자 서버로 전송하는 기능은 없습니다. `.gitignore`는 일반적인 인증 파일·키·로컬 데이터 경로를 제외하지만, 이미 추적된 파일이나 과거 커밋의 민감정보를 자동으로 제거하지는 않습니다.
+공개 저장소에는 소스·문서·합성 테스트 데이터만 포함합니다. 사용자의 인증 파일, 대화 DB, 실제 사용량·잔액 응답, 가격 캐시, 로그, 백업은 포함하지 않습니다. 실행 시 사용자 데이터는 각 설치 환경에서 처리하며, 공식 가격 문서 조회와 Hermes 계정 어댑터 및 Antigravity CLI의 서비스 조회 외에 개발자 서버로 전송하는 기능은 없습니다. `.gitignore`는 일반적인 인증 파일·키·로컬 데이터 경로를 제외하지만, 이미 추적된 파일이나 과거 커밋의 민감정보를 자동으로 제거하지는 않습니다.
 
 이것은 OS 보안 sandbox가 아닙니다. 메모리·CPU 고갈에 대한 하드 제한은 없으므로 장애 가능성 0을 보장하지 않습니다. 프로필의 전역 `plugins.isolation` 설정은 변경하지 않습니다.
 

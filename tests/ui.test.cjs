@@ -515,3 +515,28 @@ test('dashboard releases a stalled refresh even if the host ignores AbortSignal'
     assert.doesNotMatch(text(ui), /조회 오류/);
   } finally { await ui.close(); }
 });
+
+test('Google Antigravity quota renders without prior model use on both surfaces', async () => {
+  const data = accounts();
+  data.accounts = [{
+    provider: 'antigravity-oauth', status: 'ok', source: 'Google Antigravity CLI',
+    windows: [
+      { label: 'Gemini 5시간 한도 (현재 계정)', scope: 'account', used_percent: 100, remaining_percent: 0 },
+      { label: 'Gemini 주간 한도 (현재 계정)', scope: 'account', used_percent: 35, remaining_percent: 65 }
+    ]
+  }];
+  for (const desktop of [true, false]) {
+    const fetcher = async path => path.includes('/summary') ? summary({ models: [], totals: {} }) : data;
+    const loader = desktop ? loadDesktop(fetcher) : loadDashboard(fetcher);
+    const ui = await mount(loader.Page, desktop);
+    try {
+      const card = ui.container.querySelector('.usage-plus-account');
+      assert.equal(card.querySelector('h3').textContent, 'Google Antigravity');
+      const windows = card.querySelectorAll('.usage-plus-window');
+      assert.equal(windows.length, 2);
+      assert.match(windows[0].textContent, /Gemini 5시간.*잔여 0%/);
+      assert.match(windows[1].textContent, /Gemini 주간.*잔여 65%/);
+      assert.match(windows[1].textContent, /초기화: 미확인/);
+    } finally { await ui.close(); }
+  }
+});

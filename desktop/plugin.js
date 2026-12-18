@@ -126,7 +126,7 @@ function AccountCards({ data }) {
   if (!accounts.length) return null;
   return h('section', { className: 'usage-plus-section', 'aria-label': '계정 한도' }, h('h2', null, '계정 한도 및 제공자 정보'),
     accounts.length ? h('div', { className: 'usage-plus-grid' }, ...accounts.map((a, i) => h('article', { key: `${a.provider}-${i}`, className: 'usage-plus-account' },
-      h('h3', null, String(a.provider || '제공자 미확인')),
+      h('h3', null, a.provider === 'antigravity-oauth' ? 'Google Antigravity' : String(a.provider || '제공자 미확인')),
       h('p', null, ({ ok: '정상', unavailable: '조회 불가', unsupported: '미지원', error: '조회 오류' })[a.status] || '상태 미확인'),
       a.plan ? h('p', null, `플랜: ${a.plan}`) : null,
       h('p', { className: 'usage-plus-muted' }, `출처: ${a.source || '미확인'} · 수집 시각: ${date(a.fetched_at)}`),
@@ -286,7 +286,7 @@ function DesktopUsage({ ctx }) {
   return h(UsageView, { days, setDays, summary, accounts, refresh });
 }
 export default {
-  id: 'usage-plus', name: 'Usage+', version: '0.2.1', defaultEnabled: true,
+  id: 'usage-plus', name: 'Usage+', version: '0.2.2', defaultEnabled: true,
   register(ctx) {
     ctx.registerMany([
       { id: 'page', area: ROUTES_AREA, data: { path: '/usage-plus' }, render: () => h(UsageBoundary, null, h(DesktopUsage, { ctx })) },
