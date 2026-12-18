@@ -76,12 +76,15 @@ def summary(home, days):
 
 
 def accounts(home):
-    from accounts import ANTIGRAVITY_ALIASES, SUPPORTED, collect_accounts
+    from accounts import ANTIGRAVITY_ALIASES, SUPPORTED, antigravity_available, collect_accounts
     from hermes_cli.config import load_config_readonly
     from usage_core import open_readonly
     from contextlib import closing
     config = load_config_readonly() or {}
     providers = {'nous','openai-codex','anthropic','openrouter','opencode-go'}
+    # A Google CLI session does not require a Hermes provider or any previous calls.
+    if antigravity_available():
+        providers.add('antigravity-oauth')
     configured = config.get('providers') if isinstance(config, dict) else None
     if isinstance(configured, dict):
         providers.update(configured)

@@ -1,8 +1,13 @@
-"""Account display adapters. Credentials stay within Hermes's existing resolvers."""
+"""Account display adapters. Hermes and the Antigravity CLI handle sign-in."""
 from __future__ import annotations
+import json
 import math
+import os
 import re
+import subprocess
 import time
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 
@@ -14,7 +19,11 @@ SUPPORTED = {'nous', 'openai-codex', 'anthropic', 'openrouter', 'opencode-go', '
 
 def fetch_one(provider, *, home=None):
     if provider in ANTIGRAVITY_ALIASES:
-        return fetch_antigravity_pool(home=home)
+        # A configured pool owns the choice of account. Never mix it with
+        # windows from a potentially different local CLI sign-in.
+        if _pool_path().is_file():
+            return fetch_antigravity_pool(home=home)
+        return _fetch_antigravity_cli()
     if provider not in SUPPORTED:
         return unavailable(provider, 'unsupported', '검증된 계정 쿼터·잔액 조회 adapter가 없습니다. 로컬 사용량에서 잔액을 추정하지 않습니다.')
     if provider == 'nous':
@@ -36,12 +45,129 @@ def _mapping(value):
     return value if isinstance(value, dict) else {}
 
 
+def _extract_quota(model_entry):
+    if not isinstance(model_entry, dict):
+        return None, None
+    sub = model_entry.get('quotaInfo')
+    qi = sub if isinstance(sub, dict) else model_entry
+    rem = qi.get('remainingFraction')
+    if rem is None:
+        rem = qi.get('remaining_fraction')
+    reset_t = qi.get('resetTime')
+    if reset_t is None:
+        reset_t = qi.get('reset_time')
+    reset_t = reset_t if isinstance(reset_t, str) else None
+    if rem is not None and not isinstance(rem, bool):
+        try:
+            fraction = float(rem)
+            if math.isfinite(fraction) and 0.0 <= fraction <= 1.0:
+                return fraction, reset_t
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return None, reset_t
+
+
+def _pool_path():
+    return Path.home() / '.local' / 'state' / 'agy-pool' / 'state.json'
+
+
+def _agy_installation():
+    # A session marker suffices. The CLI owns all credential access and refresh.
+    root = Path.home()
+    session = root / '.gemini' / 'antigravity-cli'
+    if not (session / 'antigravity-oauth-token').is_file():
+        return None
+    # Desktop launches with a restricted PATH. Avoid searching the workspace.
+    name = 'agy.exe' if os.name == 'nt' else 'agy'
+    directories = [root / '.local' / 'bin']
+    if os.name != 'nt':
+        directories.extend(map(Path, ('/opt/homebrew/bin', '/usr/local/bin', '/usr/bin')))
+    for folder in directories:
+        binary = folder / name
+        if binary.is_file() and os.access(binary, os.X_OK):
+            return binary, session
+    return None
+
+
+def antigravity_available():
+    return _pool_path().is_file() or _agy_installation() is not None
+
+
+_CLI_WINDOWS = {
+    'gemini-5h': ('Gemini', '5h'),
+    'gemini-weekly': ('Gemini', 'weekly'),
+    '3p-5h': ('Claude·GPT', '5h'),
+    '3p-weekly': ('Claude·GPT', 'weekly'),
+    'gemini-argon-wtu-weekly': ('Argon', 'weekly'),
+}
+
+
+def _cli_windows(payload):
+    """Only accept documented group windows, never text, emails or model estimates."""
+    command = _mapping(payload.get('command'))
+    groups = _mapping(command.get('data')).get('groups')
+    if (payload.get('status') != 'SUCCESS' or command.get('name') != 'usage'
+            or not isinstance(groups, list)):
+        return []
+    readings = {}
+    for group in groups:
+        buckets = _mapping(group).get('buckets')
+        if not isinstance(buckets, list):
+            continue
+        for bucket in buckets:
+            key = _mapping(bucket).get('id')
+            if not isinstance(key, str) or key not in _CLI_WINDOWS:
+                continue
+            family, period = _CLI_WINDOWS[key]
+            if bucket.get('window', period) != period:
+                continue
+            fraction, reset = _extract_quota(bucket)
+            if fraction is None:
+                continue
+            if reset is not None:
+                try:
+                    parsed = datetime.fromisoformat(reset.replace('Z', '+00:00'))
+                    if parsed.tzinfo is None:
+                        reset = None
+                except ValueError:
+                    reset = None
+            remaining = round(100 * fraction, 1)
+            label = '5시간' if period == '5h' else '주간'
+            readings[key] = dict(label=f'{family} {label} 한도 (현재 계정)',
+                                 used_percent=round(100 - remaining, 1), remaining_percent=remaining,
+                                 reset_at=reset, scope='account', detail=None)
+    return [readings[k] for k in _CLI_WINDOWS if k in readings]
+
+
+def _fetch_antigravity_cli():
+    installation = _agy_installation()
+    if not installation:
+        return unavailable('antigravity-oauth')
+    binary, session = installation
+    # Keep provider secrets and user workspace settings out of the usage process.
+    keep = {'HOME', 'PATH', 'USER', 'USERPROFILE', 'LANG', 'LC_ALL', 'SYSTEMROOT',
+            'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'TMPDIR', 'XDG_CONFIG_HOME',
+            'XDG_STATE_HOME', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY'}
+    env = {k: v for k, v in os.environ.items() if k.upper() in keep}
+    try:
+        result = subprocess.run([str(binary), 'usage', '--json'], env=env, cwd=session,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                timeout=15, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        if result.returncode or len(result.stdout) > 256 * 1024:
+            raise ValueError('unavailable')
+        windows = _cli_windows(_mapping(json.loads(result.stdout)))
+        if not windows:
+            raise ValueError('missing quota')
+    except (OSError, subprocess.TimeoutExpired, ValueError, RecursionError):
+        return unavailable('antigravity-oauth', 'error',
+                           'Google Antigravity 한도를 읽지 못했습니다. agy usage로 로그인과 연결을 확인하세요.')
+    return dict(provider='antigravity-oauth', status='ok', source='Google Antigravity CLI',
+                fetched_at=time.time(), plan=None, windows=windows, details=[], reason=None)
+
+
 def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
     """Read local agy-pool state.json (zero network, strictly read-only)."""
-    import json
-    from datetime import datetime
-    from pathlib import Path
-    state_path = Path.home() / '.local' / 'state' / 'agy-pool' / 'state.json'
+    state_path = _pool_path()
     if not state_path.is_file():
         return unavailable('antigravity-oauth', 'unavailable', '로컬 풀 상태 파일(~/.local/state/agy-pool/state.json)이 없습니다.')
     try:
@@ -73,27 +199,6 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
                 pass
     if not current:
         current = queue[0] if len(queue) == 1 else None
-
-    def _extract_quota(model_entry):
-        if not isinstance(model_entry, dict):
-            return None, None
-        sub = model_entry.get('quotaInfo')
-        qi = sub if isinstance(sub, dict) else model_entry
-        rem = qi.get('remainingFraction')
-        if rem is None:
-            rem = qi.get('remaining_fraction')
-        reset_t = qi.get('resetTime')
-        if reset_t is None:
-            reset_t = qi.get('reset_time')
-        reset_t = reset_t if isinstance(reset_t, str) else None
-        if rem is not None and not isinstance(rem, bool):
-            try:
-                fraction = float(rem)
-                if math.isfinite(fraction) and 0.0 <= fraction <= 1.0:
-                    return fraction, reset_t
-            except (ValueError, TypeError, OverflowError):
-                pass
-        return None, reset_t
 
     active_acc = _mapping(accounts_data.get(current))
     q = _mapping(active_acc.get('apiQuota'))
