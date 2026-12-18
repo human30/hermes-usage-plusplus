@@ -164,4 +164,33 @@ class WorkerSpeedTests(unittest.TestCase):
                 self.assertIsNone(row['avg_tps'], row['model'])
                 self.assertIsNone(row['avg_latency_s'], row['model'])
 
+
+class TimingRouteTests(unittest.TestCase):
+    def test_timing_follows_the_usage_row_route_not_the_session_pool(self):
+        import sqlite3
+        from telemetry import make_record, save_record, read_timing
+        pool = 'http://127.0.0.1:18080/v1'
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            con = sqlite3.connect(home / 'state.db')
+            con.executescript("""
+                CREATE TABLE sessions(id TEXT, started_at REAL, billing_provider TEXT, billing_base_url TEXT);
+                CREATE TABLE session_model_usage(session_id TEXT, model TEXT, billing_provider TEXT,
+                    billing_base_url TEXT);
+            """)
+            con.executemany('INSERT INTO sessions VALUES (?,1000,?,?)',
+                            [('same', 'agy-gw', pool), ('other', 'agy-gw', pool), ('legacy', 'agy-gw', pool)])
+            con.executemany('INSERT INTO session_model_usage VALUES (?,?,?,?)', [
+                ('same', 'gemini-3.8-flash', 'custom', pool),
+                ('other', 'gemini-3.8-flash', 'custom', 'http://localhost:4000/v1')])
+            con.commit()
+            con.close()
+            for session in ('same', 'other', 'legacy'):
+                save_record(home, make_record(dict(api_request_id='r', session_id=session,
+                    model='gemini-3.8-flash', provider='custom', api_duration=2.0,
+                    started_at=1000, usage={'output_tokens': 100})))
+            result = read_timing(home, 999)
+            self.assertEqual(result[('antigravity-oauth', 'gemini-3.8-flash')]['timing_samples'], 1)
+            self.assertEqual(result[('custom', 'gemini-3.8-flash')]['timing_samples'], 2)
+
 if __name__ == '__main__': unittest.main()
