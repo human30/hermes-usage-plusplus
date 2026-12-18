@@ -72,19 +72,22 @@ def summary(home, days):
 
 
 def accounts(home):
-    from accounts import collect_accounts
+    from accounts import ANTIGRAVITY_ALIASES, SUPPORTED, collect_accounts
     from hermes_cli.config import load_config_readonly
     from usage_core import open_readonly
     from contextlib import closing
     config = load_config_readonly() or {}
     providers = {'nous','openai-codex','anthropic','openrouter','opencode-go'}
-    providers.update((config.get('providers') or {}).keys())
+    configured = config.get('providers') if isinstance(config, dict) else None
+    if isinstance(configured, dict):
+        providers.update(configured)
     try:
         with closing(open_readonly(home/'state.db')) as con:
             providers.update(row[0] for row in con.execute('SELECT DISTINCT billing_provider FROM session_model_usage LIMIT 64') if row[0])
     except Exception:
         pass  # Existing account adapters remain useful without a session database.
-    return collect_accounts(providers, home=home)
+    # Unknown names have no adapter. Avoid creating futures for arbitrary route IDs.
+    return collect_accounts(providers & (SUPPORTED | ANTIGRAVITY_ALIASES), home=home)
 
 
 def main():
