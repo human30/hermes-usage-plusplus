@@ -10,6 +10,7 @@ Exit codes: 0 every observed model priced, 1 at least one model unpriced,
 """
 from __future__ import annotations
 
+from functools import partial
 import argparse
 import json
 import os
@@ -28,40 +29,41 @@ REPORT_NAME = 'coverage.json'
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pricing_catalog  # noqa: E402  (sibling module, stdlib-only)
-from usage_core import verified_argon_search_sql  # noqa: E402
+from usage_core import canonical_provider, provider_sql, price_usage  # noqa: E402
 
 
-def observed_models(home, *, include_route=False):
-    """Distinct (provider, model) pairs this home has billed, most used first."""
+def observed_models(home):
+    """Read billable components per route. Only a genuinely empty DB implies no work."""
     database = Path(home) / 'state.db'
     if not database.is_file():
         return []
+    con = sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=0.5)
     try:
-        con = sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=0.5)
-    except sqlite3.Error:
-        return []
-    try:
+        con.row_factory = sqlite3.Row
         con.execute('PRAGMA query_only=ON')
         deadline = time.monotonic() + QUERY_BUDGET_SECONDS
         con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
         session_cols = {r[1] for r in con.execute('PRAGMA table_info(sessions)')}
         usage_cols = {r[1] for r in con.execute('PRAGMA table_info(session_model_usage)')}
-        verified = verified_argon_search_sql(usage_cols, session_cols) if include_route else '0'
-        join = 'LEFT JOIN sessions s ON s.id=u.session_id' if verified != '0' else ''
-        rows = con.execute(
-            f'''SELECT u.billing_provider, u.model, MIN(CASE WHEN {verified} THEN 1 ELSE 0 END)
+        if not usage_cols:
+            if session_cols and con.execute('SELECT 1 FROM sessions LIMIT 1').fetchone():
+                raise sqlite3.DatabaseError('missing usage table')
+            return []
+        con.create_function('canonical_provider', 5, canonical_provider, deterministic=True)
+        route = provider_sql(usage_cols, session_cols)
+        join = 'LEFT JOIN sessions s ON s.id=u.session_id' if session_cols else ''
+        rows = con.execute(f'''SELECT u.billing_provider AS recorded, u.model AS raw_model,
+                {route} AS provider, SUM(u.api_call_count) AS api_calls,
+                SUM(u.input_tokens) AS input_tokens, SUM(u.output_tokens) AS output_tokens,
+                SUM(u.cache_read_tokens) AS cache_read_tokens, SUM(u.cache_write_tokens) AS cache_write_tokens
                 FROM session_model_usage u {join}
                 WHERE u.model IS NOT NULL AND u.model != ''
-                GROUP BY u.billing_provider, u.model
-                ORDER BY SUM(COALESCE(u.api_call_count, 0)) DESC, u.model LIMIT ?''',
-            (MAX_MODELS,)).fetchall()
-    except sqlite3.Error:
-        return []
+                GROUP BY 1, 2, 3 ORDER BY api_calls DESC, u.model LIMIT ?''', (MAX_MODELS + 1,)).fetchall()
+        if len(rows) > MAX_MODELS:
+            raise ValueError('coverage_limit_exceeded')
+        return [dict(row) for row in rows]
     finally:
         con.close()
-    if include_route:
-        return [(str(provider or ''), str(model), bool(verified)) for provider, model, verified in rows]
-    return [(str(provider or ''), str(model)) for provider, model, _ in rows]
 
 
 def official_reference():
@@ -86,21 +88,20 @@ def official_reference():
 
 def audit(pairs, snapshot, reference=None):
     """Coverage for this home: which observed models resolve to a tariff."""
-    reference_price, canonical_model = reference or (None, None)
+    reference_price = reference[0] if reference else None
+
+    def runtime(provider, model):
+        try:
+            return reference_price(provider, model)
+        except Exception:  # A changed runtime snapshot leaves this tariff unknown.
+            return None
+
+    native = partial(snapshot.lookup_price, native_only=True)
     missing = []
-    for provider, model, *route in pairs:
-        lookup_provider = 'aistudio2api' if route and route[0] else provider
-        entry = snapshot.lookup_price(lookup_provider, model)
-        canonical = canonical_model(model) if canonical_model is not None else None
-        if entry is None and canonical and canonical != model:
-            entry = snapshot.lookup_price(lookup_provider, canonical)
-        if entry is None and reference_price is not None:
-            try:
-                entry = reference_price(lookup_provider, canonical or model)
-            except Exception:  # noqa: BLE001 - a reference failure is not a priced model
-                entry = None
-        if entry is None:
-            missing.append({'provider': provider, 'model': model})
+    for part in pairs:
+        value, _, _ = price_usage(part, snapshot.lookup_price, native, runtime if reference_price else None)
+        if value is None:
+            missing.append({'provider': part['recorded'] or '', 'model': part['raw_model']})
     return missing
 
 
@@ -118,17 +119,19 @@ def _write_report(home, report):
     try:
         fd, temporary = tempfile.mkstemp(prefix='.coverage-', suffix='.tmp', dir=directory)
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-            os.fchmod(stream.fileno(), 0o600)
+            if hasattr(os, 'fchmod'):
+                os.fchmod(stream.fileno(), 0o600)
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, directory / REPORT_NAME)
         temporary = None
-        handle = os.open(directory, os.O_RDONLY)
-        try:
-            os.fsync(handle)
-        finally:
-            os.close(handle)
+        if os.name != 'nt':  # Windows cannot open a directory with os.open.
+            handle = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(handle)
+            finally:
+                os.close(handle)
     finally:
         if temporary is not None:
             Path(temporary).unlink(missing_ok=True)
@@ -140,9 +143,9 @@ def report(home, *, refresh=True):
     home = Path(home).resolve()
     if refresh:
         pricing_catalog.refresh_prices(home)
-    status = pricing_catalog.status(home)
     snapshot = pricing_catalog.PriceSnapshot(home)
-    pairs = observed_models(home, include_route=True)
+    status = snapshot.status()
+    pairs = observed_models(home)
     reference = official_reference()
     missing = audit(pairs, snapshot, reference)
     result = {
@@ -183,6 +186,7 @@ def run(homes, *, refresh=True):
     reports, errors, incomplete = [], 0, 0
     for home in homes:
         try:
+            home = Path(home).resolve()
             item = report(home, refresh=refresh)
         except Exception as exc:  # noqa: BLE001 - one bad home must not hide the others
             errors += 1
