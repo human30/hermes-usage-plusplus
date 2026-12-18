@@ -19,7 +19,7 @@ Hermes용 사용량·계정 한도 플러그인. 코어 수정 없이 웹 Dashbo
 
 ## Install from Git — 권장 설치 방법
 
-**Hermes Desktop → Capabilities → Plugins → Install from Git**에 아래 주소를 붙여 넣으세요.
+Hermes Agent 1.0.7의 기본 화면에서는 **Hermes Market → Plugins**로 이동한 뒤 **+ (Install from Git)**를 눌러 아래 주소를 붙여 넣으세요. 이전 버전에서는 **Capabilities → Plugins → Install from Git**을 사용하세요.
 
 ```text
 https://github.com/human30/hermes-usage-plusplus.git
@@ -30,11 +30,15 @@ https://github.com/human30/hermes-usage-plusplus.git
 1. 설치 대화상자가 저장소를 검사할 때까지 기다립니다.
 2. **Agent와 Desktop을 모두 선택**하고, Agent를 설치할 연결·프로필이 맞는지 확인합니다.
 3. 설치 후 활성화 옵션을 선택하고 설치를 승인합니다. Node 패키지는 개발용 미리보기와 테스트에서만 사용합니다. 플러그인 설치 중 Node 의존성을 설치할지 묻는다면 건너뛰어도 됩니다.
-4. 설치 후 **Capabilities → Plugins → Filters → Installed**에서 `usage`를 검색합니다. 공식 온라인 카탈로그에는 등록되지 않았으므로 **Installed** 목록에서 찾으세요.
-5. **Usage+ 카드의 제목을 눌러 상세 화면**을 엽니다. **`Agent: Usage+`와 `Desktop: Usage+`를 각각 ON**으로 확인합니다.
+4. **Hermes Market → Plugins → Installed**에서 `usage`를 검색합니다. 이전 버전에서는 **Capabilities → Plugins → Filters → Installed**를 여세요.
+5. **Usage+ 카드의 제목**을 눌러 상세 화면을 엽니다. **Desktop** 스위치를 켜세요. Agent 스위치가 보이면 해당 프로필의 Agent도 켭니다. Agent 이름만 표시되는 버전에서는 아래 CLI로 설치 상태를 확인할 수 있습니다.
 6. 왼쪽 사이드바의 **Usage+**를 엽니다. 7일·30일·90일 선택과 새로고침을 사용할 수 있습니다.
 
-> **중요:** 바깥 Usage+ 카드의 스위치가 ON이어도 상세 화면의 Desktop 스위치는 OFF일 수 있습니다. 메뉴가 안 보일 때는 재설치보다 **`Desktop: Usage+`**부터 확인하세요. 두 스위치는 서로 다른 실행 부분을 제어합니다.
+> Desktop의 활성화 선택은 현재 앱이나 브라우저에 저장됩니다. 통합 패키지 설치와 Agent 활성화가 끝나도 Desktop 스위치가 꺼져 있을 수 있습니다. 다른 브라우저나 기기에서 사이드바 메뉴가 보이지 않으면 **Usage+ → Desktop**을 확인하세요.
+
+### Safari와 원격 연결
+
+Safari에서 Hermes Webapp을 열면 Desktop과 같은 메뉴를 사용할 수 있습니다. 기존 웹 Dashboard에서는 **Usage+** 탭을 여세요. Safari 웹 앱에 저장한 주소가 원격 서버를 가리킨다면 해당 서버가 실행 중이고 그곳의 Agent에 플러그인이 설치되어 있어야 합니다. 로컬 Agent에 설치한 플러그인은 원격 서버에 자동으로 복사되지 않습니다.
 
 ### 저장소 접근 확인
 
@@ -63,7 +67,9 @@ hermes plugins install https://github.com/human30/hermes-usage-plusplus.git --en
 hermes plugins doctor usage-plus
 ```
 
-웹 Dashboard는 새로고침하면 Usage/Analytics 상단과 Usage+ 탭에서 사용할 수 있습니다. Desktop 메뉴가 안 보이면 Plugins 화면의 **Rescan**을 누른 뒤 위의 두 스위치를 확인하세요. 플러그인 활성화는 앱/gateway 전체 재시작 없이 가능합니다.
+설치되어 있지만 Agent가 비활성 상태라면 `hermes plugins enable usage-plus`를 실행하세요. `doctor`는 플러그인을 불러오고 훅을 등록할 수 있는지 검사합니다.
+
+웹 Dashboard는 새로고침하면 Usage/Analytics 상단과 Usage+ 탭에서 사용할 수 있습니다. Desktop 메뉴가 안 보이면 Plugins 화면에서 **Rescan**이 제공될 때 다시 검색한 뒤 Usage+ 상세 화면을 확인하세요. 플러그인 활성화는 앱/gateway 전체 재시작 없이 가능합니다.
 
 ## 공식 가격표 초기화 및 수동 갱신
 
@@ -158,6 +164,8 @@ hermes plugins doctor usage-plus
 Python 테스트는 Hermes 환경 또는 FastAPI와 HTTPX를 설치한 별도 Python 환경에서 실행할 수 있습니다. 계정 연동과 `hermes plugins doctor`는 Hermes를 설치한 환경에서 확인하세요. Windows 예약 작업 테스트는 Windows에서, systemd 설치 테스트는 POSIX에서 실행합니다.
 
 UI 테스트와 미리보기는 이 저장소의 의존성을 사용합니다. CI는 Node.js 24와 Bun을 사용합니다. 빌드 후 `bun run preview --host 127.0.0.1`로 여는 화면은 합성 데이터로 동작합니다. 필요하면 `HERMES_CORE_DIR`로 UI 테스트에 사용할 Hermes 소스 경로를 지정할 수 있습니다.
+
+Hermes의 `plugins validate`는 현재 계정 어댑터, 자식 프로세스 환경, 보조 단가 조회에 사용하는 내부 모듈을 경고로 표시합니다. Hermes를 업그레이드할 때는 `doctor`와 함께 사용량·계정 조회 및 가격표 갱신을 확인하세요.
 
 ## 비활성화 / 롤백
 
