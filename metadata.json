@@ -1,6 +1,6 @@
 {
   "name": "Hermes Usage+ Dashboard",
-  "description": "Hermes 모델별 사용량 통계, 캐시 효율 분석, 계정 쿼터 한도 및 공식 API 단가 환산 대시보드",
+  "description": "Track Hermes model usage, cache performance, account quotas and API value.",
   "permissions": [],
   "capabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

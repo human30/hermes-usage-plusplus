@@ -135,7 +135,7 @@ def read_timing(home: Path, cutoff, *, warnings=None):
         except sqlite3.Error:
             skipped = True
     if skipped and warnings is not None:
-        warnings.append('일부 프로필의 속도 기록을 읽지 못해 측정 표본에서 제외했습니다.')
+        warnings.append('Some profiles had unreadable timing records and were excluded from speed measurements.')
     final = {}
     for key, data in results.items():
         dur = data['sum_dur']

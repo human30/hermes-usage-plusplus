@@ -1,9 +1,9 @@
 {
   "name": "usage-plus",
   "label": "Usage+",
-  "description": "모델별 사용량·속도·캐시·API 환산액·서비스 잔여량",
+  "description": "Model usage, speed, cache performance, API value and remaining quotas",
   "icon": "BarChart3",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "tab": {"path": "/usage-plus", "position": "after:analytics"},
   "slots": ["analytics:top"],
   "entry": "dist/index.js",

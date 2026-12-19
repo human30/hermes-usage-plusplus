@@ -37,7 +37,7 @@ class SnapshotCache:
                 # date ranges before the first worker exits. Bound both the
                 # running set and its backlog, including cancelled HTTP calls.
                 if len(self._busy) >= 4:
-                    return self._failure(key, '다른 조회가 진행 중입니다. 잠시 후 다시 확인하세요.')
+                    return self._failure(key, 'Another request is running. Try again shortly.')
                 self._busy[key] = shared = Future()
         if pending is not None:
             # Concurrent tabs may request the same snapshot before the first load
@@ -46,29 +46,29 @@ class SnapshotCache:
                 return pending.result(timeout=31 + queue_timeout)
             except TimeoutError:
                 with self._guard:
-                    return self._failure(key, '다른 조회의 응답 대기 시간을 초과했습니다.')
+                    return self._failure(key, 'The previous request timed out.')
         # Wait outside the guard so completed workers can release their slots.
         acquired = False
         try:
             acquired = self._slots.acquire(timeout=queue_timeout)
             if not acquired:
                 with self._guard:
-                    result = self._failure(key, '다른 조회가 진행 중입니다. 잠시 후 다시 확인하세요.')
+                    result = self._failure(key, 'Another request is running. Try again shortly.')
                 shared.set_result(result)
                 return result
             try:
                 result = loader()
                 if not isinstance(result, dict):
-                    result = error_result('잘못된 조회 응답')
+                    result = error_result('Invalid response')
             except Exception:
-                result = error_result('조회 실패')
+                result = error_result('Request failed')
             with self._guard:
                 if result.get('status') == 'ok':
                     if len(self._values) >= 32 and key not in self._values:
                         self._values.pop(next(iter(self._values)))
                     self._values[key] = (time.monotonic(), result)
                 else:
-                    result = self._failure(key, result.get('error') or '조회 실패')
+                    result = self._failure(key, result.get('error') or 'Request failed')
             shared.set_result(result)
             return result
         finally:
@@ -87,7 +87,7 @@ def fetch_snapshot(kind, days=30, *, refresh=False):
     from tools.environments.local import served_profile_child_env
     home = Path(hermes_constants.get_hermes_home())
     if kind not in {'summary','accounts','pricing-status'}:
-        return error_result('지원하지 않는 조회')
+        return error_result('Unsupported request')
     key = (str(home.resolve()), kind, days if kind=='summary' else 0)
     def load():
         env = served_profile_child_env(target_home=home, inherit_credentials=kind == 'accounts')
@@ -134,15 +134,15 @@ def run_child(command, *, timeout: float=30, env=None, scratch=None):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
-                return error_result('조회 시간 제한 초과: 작업 프로세스를 종료했습니다.')
+                return error_result('The request timed out and the worker stopped.')
             if proc.returncode:
-                return error_result('조회 작업 실패: gateway는 계속 실행됩니다.')
+                return error_result('The worker failed. The gateway is still running.')
             if os.fstat(output.fileno()).st_size > MAX_RESPONSE_BYTES:
-                return error_result('조회 결과 크기 제한 초과')
+                return error_result('The response exceeds the size limit.')
             output.seek(0)
             result = json.load(output, parse_float=_finite_number, parse_constant=_finite_number)
             if not isinstance(result, dict) or result.get('status') not in {'ok','error','stale'}:
-                return error_result('잘못된 조회 응답')
+                return error_result('Invalid response')
             return result
     except (OSError, ValueError, TypeError, RecursionError):
-        return error_result('조회 프로세스를 실행하거나 응답을 읽을 수 없습니다.')
+        return error_result('Could not start the worker or read its response.')

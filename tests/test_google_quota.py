@@ -60,12 +60,12 @@ class GoogleQuotaTests(unittest.TestCase):
         self.assertNotIn('private', str(account))
         windows = {item['label']: item for item in account['windows']}
         self.assertEqual(len(windows), 4)
-        self.assertEqual(windows['Gemini 5시간 한도 (현재 계정)']['remaining_percent'], 90.5)
-        self.assertEqual(windows['Gemini 주간 한도 (현재 계정)']['used_percent'], 73)
-        self.assertEqual(windows['Gemini 주간 한도 (현재 계정)']['reset_at'], '2030-01-01T12:00:00Z')
-        self.assertEqual(windows['Claude·GPT 5시간 한도 (현재 계정)']['remaining_percent'], 0)
-        self.assertIsNone(windows['Claude·GPT 주간 한도 (현재 계정)']['reset_at'])
-        self.assertEqual(windows['Claude·GPT 주간 한도 (현재 계정)']['used_percent'], 0)
+        self.assertEqual(windows['Gemini 5h']['remaining_percent'], 90.5)
+        self.assertEqual(windows['Gemini weekly']['used_percent'], 73)
+        self.assertEqual(windows['Gemini weekly']['reset_at'], '2030-01-01T12:00:00Z')
+        self.assertEqual(windows['Claude·GPT 5h']['remaining_percent'], 0)
+        self.assertIsNone(windows['Claude·GPT weekly']['reset_at'])
+        self.assertEqual(windows['Claude·GPT weekly']['used_percent'], 0)
         self.run_cli.assert_called_once()
         args, opts = self.run_cli.call_args
         self.assertEqual(args[0], [str(self.binary), 'usage', '--json'])
