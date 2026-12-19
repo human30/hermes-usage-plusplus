@@ -76,12 +76,12 @@ def summary(home, days):
 
 
 def accounts(home, *, background=False):
-    from accounts import ANTIGRAVITY_ALIASES, GOOGLE_ULTRA, SUPPORTED, antigravity_available, collect_accounts
+    from accounts import ANTIGRAVITY_ALIASES, BACKGROUND_PROVIDERS, GOOGLE_ULTRA, antigravity_available, collect_accounts
     from hermes_cli.config import load_config_readonly
     from usage_core import open_readonly
     from contextlib import closing
     config = load_config_readonly() or {}
-    providers = {'nous','openai-codex','anthropic','openrouter','opencode-go'}
+    providers = BACKGROUND_PROVIDERS - ANTIGRAVITY_ALIASES
     # A Google CLI session does not require a Hermes provider or any previous calls.
     if antigravity_available():
         providers.add('antigravity-oauth')
@@ -94,7 +94,7 @@ def accounts(home, *, background=False):
     except Exception:
         pass  # Existing account adapters remain useful without a session database.
     # Unknown names have no adapter. Avoid creating futures for arbitrary route IDs.
-    providers &= SUPPORTED | ANTIGRAVITY_ALIASES
+    providers &= BACKGROUND_PROVIDERS | ANTIGRAVITY_ALIASES
     # Never let a configured alias or past usage opt this provider into polling.
     if not background:
         providers.add(GOOGLE_ULTRA)
