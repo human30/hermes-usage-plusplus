@@ -12,12 +12,15 @@ from typing import Any
 
 
 ANTIGRAVITY_ALIASES = {'antigravity-oauth', 'antigravity-pool', 'google-antigravity', 'agy-gw'}
+GOOGLE_ULTRA = 'google-ai-ultra'
 
 
 SUPPORTED = {'nous', 'openai-codex', 'anthropic', 'openrouter', 'opencode-go', 'antigravity-oauth'}
 
 
 def fetch_one(provider, *, home=None):
+    if provider == GOOGLE_ULTRA:
+        return _fetch_google_ultra()
     if provider in ANTIGRAVITY_ALIASES:
         # A configured pool owns the choice of account. Never mix it with
         # windows from a potentially different local CLI sign-in.
@@ -39,6 +42,48 @@ def fetch_one(provider, *, home=None):
         return snapshot_view(provider, build_nous_credits_snapshot(account))
     from agent.account_usage import fetch_account_usage
     return snapshot_view(provider, fetch_account_usage(provider, read_only=True))
+
+
+def _fetch_google_ultra():
+    """Use Hermes' active login. Never derive the allowance from Antigravity or token counts."""
+    try:
+        from agent.account_usage import fetch_account_usage
+        from hermes_cli.model_picker_usage import on_demand_usage_providers
+    except ImportError:
+        return unavailable(GOOGLE_ULTRA, 'unsupported')
+
+    # The picker checks the provider's sign-in state and excludes ambiguous pools.
+    # This also works before the first chat and when a different model is active.
+    if GOOGLE_ULTRA not in on_demand_usage_providers():
+        return unavailable(GOOGLE_ULTRA)
+    snapshot = fetch_account_usage(GOOGLE_ULTRA, read_only=True)
+    if (not snapshot or snapshot.provider != GOOGLE_ULTRA or snapshot.unavailable_reason
+            or not snapshot.windows):
+        return unavailable(GOOGLE_ULTRA, 'error')
+    window = snapshot.windows[0]
+    used = window.used_percent
+    if type(used) not in (float, int) or not 0 <= used <= 100:
+        return unavailable(GOOGLE_ULTRA, 'error')
+    reset = window.reset_at
+    if reset and reset.tzinfo is None:
+        reset = None
+    if reset and reset.timestamp() <= time.time():
+        return unavailable(GOOGLE_ULTRA, 'error')
+    # model_shares describes the distribution of usage within this one allowance.
+    shares = []
+    for item in getattr(snapshot, 'model_shares', ()) or ():
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        model, share = item
+        if (isinstance(model, str) and re.fullmatch(r'[A-Za-z0-9._/-]{1,160}', model)
+                and type(share) in (float, int) and 0 < share <= 100):
+            shares.append(f'{safe_text(model)} {share:g}%')
+    details = ['Share of usage · ' + ' · '.join(shares[:20])] if used and shares else []
+    return dict(provider=GOOGLE_ULTRA, status='ok', source='Hermes · Google AI Ultra',
+                fetched_at=snapshot.fetched_at.timestamp(), plan=None, details=details, reason=None,
+                windows=[dict(label='Monthly allowance', used_percent=used,
+                              remaining_percent=round(100 - used, 1),
+                              reset_at=reset.isoformat() if reset else None, scope='account', detail=None)])
 
 
 def _mapping(value):

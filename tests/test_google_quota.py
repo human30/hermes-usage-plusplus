@@ -1,13 +1,14 @@
-"""Synthetic Antigravity CLI output only. Do not run a real CLI from unit tests."""
+"""Synthetic Hermes Google AI Ultra snapshots and Antigravity CLI output only."""
 import json
 import os
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import accounts
@@ -112,3 +113,82 @@ class GoogleQuotaTests(unittest.TestCase):
         item, = accounts.fetch_one('google-antigravity')['windows']
         self.assertEqual(item['remaining_percent'], 40)
         self.assertIsNone(item['reset_at'])
+
+
+class GoogleUltraTests(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime.now(timezone.utc)
+        self.reset = self.now + timedelta(days=8)
+        self.window = SimpleNamespace(label='Monthly allowance', used_percent=10.7, reset_at=self.reset)
+        self.snapshot = SimpleNamespace(provider='google-ai-ultra', fetched_at=self.now,
+            windows=(self.window,), unavailable_reason=None, identity='private@example.test',
+            raw={'token': 'SECRET'}, model_shares=(('gemini-example', 60), ('other-model', 40),
+                ('private@example.test', 100), ('invalid', float('nan')), ('bad', 120), None))
+        self.fetch = Mock(return_value=self.snapshot)
+        self.signed_in = {'google-ai-ultra': 'Google AI Ultra'}
+        stubs = patch.dict(sys.modules, {
+            'agent.account_usage': SimpleNamespace(fetch_account_usage=self.fetch),
+            'hermes_cli.model_picker_usage': SimpleNamespace(on_demand_usage_providers=lambda: self.signed_in),
+            'hermes_cli.config': SimpleNamespace(load_config_readonly=lambda: {}),
+        })
+        stubs.start()
+        self.addCleanup(stubs.stop)
+
+    def test_monthly_allowance_with_no_cli_history_or_selected_google_model(self):
+        collect = accounts.collect_accounts
+        def only_ultra(names, **kwargs):
+            self.assertIn('google-ai-ultra', names)
+            self.assertNotIn('antigravity-oauth', names)
+            return collect(['google-ai-ultra'], **kwargs)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(accounts, 'antigravity_available', return_value=False), \
+                patch.object(accounts, 'collect_accounts', side_effect=only_ultra):
+            row, = worker.accounts(Path(tmp))['accounts']
+        self.fetch.assert_called_once_with('google-ai-ultra', read_only=True)
+        self.assertEqual(row['status'], 'ok')
+        window, = row['windows']
+        self.assertEqual(window['label'], 'Monthly allowance')
+        self.assertEqual(window['remaining_percent'], 89.3)
+        self.assertEqual(window['reset_at'], self.reset.isoformat())
+        self.assertEqual(row['details'], ['Share of usage · gemini-example 60% · other-model 40%'])
+        self.assertNotIn('private', str(row))
+        self.assertNotIn('SECRET', str(row))
+
+    def test_daily_or_weekly_limits_are_never_inferred_from_the_monthly_balance(self):
+        self.window.used_percent = 100
+        self.window.reset_at = None
+        window, = accounts.fetch_one('google-ai-ultra')['windows']
+        self.assertEqual(window['remaining_percent'], 0)
+        self.assertIsNone(window['reset_at'])
+        self.window.used_percent = 0
+        row = accounts.fetch_one('google-ai-ultra')
+        self.assertEqual(row['windows'][0]['remaining_percent'], 100)
+        self.assertEqual(row['details'], [])
+
+    def test_signed_out_or_missing_account_never_falls_back_to_cli(self):
+        self.signed_in.clear()
+        with patch.object(accounts, '_fetch_antigravity_cli') as cli:
+            self.assertEqual(accounts.fetch_one('google-ai-ultra')['status'], 'unavailable')
+            self.fetch.assert_not_called()
+            cli.assert_not_called()
+
+    def test_background_poll_ignores_ultra_even_if_configured(self):
+        sys.modules['hermes_cli.config'].load_config_readonly = lambda: {
+            'providers': {'google-ai-ultra': {}, 'google-account': {}, 'solstice': {}, 'gemini': {}}}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(accounts, 'antigravity_available', return_value=True), \
+                patch.object(accounts, 'collect_accounts') as collect:
+            worker.accounts(Path(tmp), background=True)
+        names = collect.call_args.args[0]
+        self.assertIn('antigravity-oauth', names)
+        self.assertFalse({'google-ai-ultra', 'google-account', 'solstice', 'gemini'} & names)
+
+    def test_unavailable_or_expired_and_invalid_quota_are_not_displayed(self):
+        for bad in [None, True, 101, -1, '12', float('nan'), float('inf')]:
+            self.window.used_percent = bad
+            self.assertEqual(accounts.fetch_one('google-ai-ultra')['windows'], [])
+        self.window.used_percent = 50
+        self.window.reset_at = self.now - timedelta(seconds=1)
+        self.assertEqual(accounts.fetch_one('google-ai-ultra')['windows'], [])
+        self.snapshot.unavailable_reason = 'private error'
+        self.assertNotIn('private', str(accounts.fetch_one('google-ai-ultra')))
+        self.fetch.return_value = None
+        self.assertEqual(accounts.fetch_one('google-ai-ultra')['windows'], [])

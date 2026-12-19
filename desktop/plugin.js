@@ -6,6 +6,29 @@ const h = React.createElement;
 function resourcePath(path, refresh) {
   return refresh ? path + (path.includes('?') ? '&' : '?') + 'refresh=true' : path;
 }
+const googleUltra = 'google-ai-ultra';
+// Keep the last explicit read in this mounted view only. The normal five-minute
+// poll and other providers' reset events must not start a Google Ultra request.
+function quotaRequests() {
+  let opened = false, monthly = null;
+  return {
+    path(mode) {
+      const background = mode === 'rollover' || (opened && !mode);
+      return resourcePath('/accounts' + (background ? '?background=true' : ''), mode);
+    },
+    accept(path, data) {
+      opened = true;
+      const rows = Array.isArray(data.accounts) ? data.accounts : [];
+      const latest = rows.find(a => a?.provider === googleUltra);
+      if (!path.includes('background=true') || latest) {
+        monthly = latest?.status === 'ok' ? latest : null;
+      } else if (monthly) {
+        return { ...data, accounts: [...rows, monthly].sort((a, b) => String(a?.provider).localeCompare(String(b?.provider))) };
+      }
+      return data;
+    }
+  };
+}
 function checkedSnapshot(data) {
   if (data?.status === 'error') throw new Error(String(data.error || 'Could not load data.'));
   if (!data || !['ok', 'stale'].includes(data.status)) throw new Error('Invalid response.');
@@ -222,6 +245,7 @@ function QueryStatus({ title, query }) {
 }
 const providerNames = new Map([
   ['antigravity-oauth', 'Google Antigravity'], ['anthropic', 'Anthropic'], ['openai-codex', 'OpenAI Codex'],
+  [googleUltra, 'Google AI Ultra'],
   ['nous', 'Nous'], ['opencode-go', 'OpenCode Go'], ['openrouter', 'OpenRouter'], ['google', 'Google'], ['openai', 'OpenAI'], ['deepseek', 'DeepSeek']
 ]);
 const quotaNames = new Map([
@@ -240,7 +264,8 @@ function quotaRows(a) {
   const renewal = details.find(line => line.startsWith('Renews: '))?.slice(8);
   const rows = (Array.isArray(a.windows) ? a.windows : []).filter(Boolean).map(w => {
     const renews = a.provider === 'nous' && w.label === 'Subscription' && !w.reset_at;
-    return { ...w, name: quotaNames.get(w.label) || String(w.label || 'Quota'),
+    const name = a.provider === googleUltra && w.label === 'Monthly allowance' ? 'Monthly (Hermes)' : quotaNames.get(w.label);
+    return { ...w, name: name || String(w.label || 'Quota'),
       at: resetMillis(renews ? renewal : w.reset_at), renewal: renews };
   });
   // Hermes supplies balances as labelled details, even for accounts with no percentage windows.
@@ -278,12 +303,17 @@ function useQuotaClock(accounts, fetchedAt, refresh) {
   const mounted = React.useRef(now);
   const refreshed = React.useRef(0);
   const collected = finite(fetchedAt) ? fetchedAt * 1000 : mounted.current;
-  let next = Infinity, expired = 0;
+  let next = Infinity, expired = 0, monthlyExpired = false;
   for (const account of accounts) {
+    // A poll can finish just after the retained monthly reading rolls over.
+    const readAt = account.provider === googleUltra && finite(account.fetched_at) ? account.fetched_at * 1000 : collected;
     for (const { at } of account.rows) {
       if (!finite(at)) continue;
       if (at <= now) {
-        if (at > collected) expired = Math.max(expired, at);
+        if (at > readAt) {
+          expired = Math.max(expired, at);
+          if (account.provider === googleUltra) monthlyExpired = true;
+        }
         continue;
       }
       const left = at - now;
@@ -293,14 +323,14 @@ function useQuotaClock(accounts, fetchedAt, refresh) {
   }
   React.useEffect(() => {
     // The page can open on a five-minute snapshot that predates a reset.
-    if (expired > refreshed.current) {
+    if (refresh && expired > refreshed.current) {
       refreshed.current = expired;
-      refresh();
+      refresh(monthlyExpired ? 'explicit' : 'rollover');
     }
     if (!finite(next)) return;
     const timer = setTimeout(tick, Math.max(1, next - Date.now()));
     return () => clearTimeout(timer);
-  }, [next, expired, refresh]);
+  }, [next, expired, monthlyExpired, refresh]);
   return now;
 }
 function QuotaLine({ provider, row, now, expanded }) {
@@ -507,7 +537,7 @@ function UsageView({ days, setDays, summary, accounts, refresh, refreshQuotas })
       h('div', { className: 'usage-plus-summary-info' },
         h('span', null, 'Prompt ' + number(t.prompt_tokens) + ' · Cache reads ' + number(t.cache_read_tokens)),
         h('span', null, 'Priced ' + number(complete) + ' / ' + number(count) + ((t.unique_models == null ? ' model/provider pair' : ' model') + (count === 1 ? '' : 's'))))),
-    h(AccountQuotas, { data: accounts.data, refresh: refreshQuotas }), summary.data ? h(ModelTable, { groups }) : null,
+    h(AccountQuotas, { data: accounts.data, refresh: accounts.isFetching ? null : refreshQuotas }), summary.data ? h(ModelTable, { groups }) : null,
     h(PricingStatus, { data: summary.data?.pricing, groups }),
     h(UsageNotes, { days, summary: summary.data, accounts: accounts.data }));
 }
@@ -517,36 +547,41 @@ function DesktopUsage({ ctx }) {
   const profile = useValue(host.state.profile);
   const connection = useValue(host.state.gateway);
   const epoch = gatewayActivationEpoch();
-  const manual = React.useRef(new Set());
+  const quotas = React.useMemo(quotaRequests, [profile, connection, epoch]);
+  const manual = React.useRef(new Map());
   const useResource = (kind, interval) => useQuery({
     queryKey: ['usage-plus', profile, connection, epoch, kind, ...(kind === 'summary' ? [days] : [])],
     queryFn: async ({ signal }) => {
-      const path = kind === 'summary' ? `/summary?days=${days}` : '/accounts';
-      const data = await ctx.rest(resourcePath(path, manual.current.delete(kind)), { timeoutMs: 45000 });
+      const mode = manual.current.get(kind);
+      manual.current.delete(kind);
+      const path = kind === 'summary' ? resourcePath(`/summary?days=${days}`, mode) : quotas.path(mode);
+      const data = await ctx.rest(path, { timeoutMs: 45000 });
       // ctx.rest has no AbortSignal option. Never publish a response from an old route.
       if (signal.aborted || profile !== host.state.profile.get() || connection !== host.state.gateway.get() || epoch !== gatewayActivationEpoch()) {
         const error = new Error('Connection changed. The previous response was discarded.'); error.name = 'AbortError'; throw error;
       }
-      return checkedSnapshot(data);
+      const snapshot = checkedSnapshot(data);
+      return kind === 'accounts' ? quotas.accept(path, snapshot) : snapshot;
     },
-    refetchInterval: interval, staleTime: interval, retry: false, refetchOnWindowFocus: false
+    refetchInterval: interval, staleTime: interval, retry: false, refetchOnWindowFocus: false,
+    ...(kind === 'accounts' ? { gcTime: 0, refetchOnMount: 'always' } : {})
   });
   const summary = useResource('summary', 60000);
   const accounts = useResource('accounts', 300000);
-  function refreshQuotas() {
+  function refreshQuotas(mode = 'explicit') {
     if (accounts.isFetching) return;
-    manual.current.add('accounts');
+    manual.current.set('accounts', mode);
     void accounts.refetch({ cancelRefetch: false });
   }
   function refresh() {
-    manual.current.add('summary');
+    manual.current.set('summary', 'explicit');
     void summary.refetch({ cancelRefetch: false });
     refreshQuotas();
   }
   return h(UsageView, { days, setDays, summary, accounts, refresh, refreshQuotas });
 }
 export default {
-  id: 'usage-plus', name: 'Usage+', version: '0.2.4', defaultEnabled: true,
+  id: 'usage-plus', name: 'Usage+', version: '0.2.5', defaultEnabled: true,
   register(ctx) {
     ctx.registerMany([
       { id: 'page', area: ROUTES_AREA, data: { path: '/usage-plus' }, render: () => h(UsageBoundary, null, h(DesktopUsage, { ctx })) },
