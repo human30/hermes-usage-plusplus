@@ -10,8 +10,9 @@ Hermes용 사용량·계정 한도 플러그인. 코어 수정 없이 웹 Dashbo
 - 관측된 캐시 적중률: `cache_read / (uncached_input + cache_read + cache_write)`
 - 설치 후 측정되는 처리속도: `sum(output_tokens) / sum(API request seconds)`. 측정 기록이 없는 모델은 "속도 측정 없음"으로 표시하며, 다른 경로에서 측정했거나 여러 경로가 섞여 제공자를 특정할 수 없는 속도는 참고값으로 구분합니다.
 - 실제 청구액, Hermes 기록의 추정 비용, 최신 공식 단가의 **API 환산 참고액**을 분리
-- 서비스가 반환한 계정 한도와 초기화 시각, 크레딧 정보. 초기화까지 남은 시간으로 한도 주기를 추정하지 않습니다.
-- 조회 불가·미지원·실패 계정 카드는 숨기고, 표시할 계정이 없으면 해당 영역도 숨김
+- **계정 한도**에서 제공자별 한도와 잔여량, 초기화까지 남은 시간을 한 줄씩 확인합니다. 막대는 남은 비율을 나타냅니다. **상세 정보**를 펼치면 정확한 현지 초기화 시각, 사용률, 범위, 출처와 수집 시각을 볼 수 있습니다.
+- 남은 시간은 화면에서 계산하며 마지막 1분은 초 단위로 표시합니다. 초기화 시각이 되면 계정 정보만 다시 조회합니다. 기한이 지난 값은 **갱신 대기**, 잔여량이나 시각이 없으면 **미확인**, 별도 초기화 일정이 없는 잔액은 **—**로 표시합니다. 한도 주기로 초기화 시각을 추정하지 않습니다.
+- 조회 불가·미지원·실패 계정은 숨기고, 표시할 계정이 없으면 해당 영역도 숨김
 - 경유 제공자/결제 방식 미확인 또는 단가 누락 시, 식별된 모델 원제공자의 공식 API 단가로 참고 환산
 - 가격 출처 열·링크·버전 문구를 화면에서 제거하고, 검증용 출처·단가 metadata는 backend에 보존
 - 공식 가격 자동 수집과 source별 정상 확인 시각, 갱신 오류, 가격 적용 범위
@@ -73,12 +74,12 @@ hermes plugins doctor usage-plus
 
 ## Google Antigravity 할당량
 
-Agent가 실행되는 기기에서 Google Antigravity CLI에 로그인한 상태로 `agy usage --json`을 실행할 수 있으면 Usage+가 해당 계정의 할당량을 조회합니다. Hermes에서 아직 모델을 사용하지 않은 경우에도 **새로고침**을 누르면 **Google Antigravity** 카드가 나타납니다. Gemini와 Claude·GPT의 5시간 한도와 주간 한도는 각각 표시합니다. 초기화 시각을 받지 못한 항목은 **미확인**으로 남깁니다.
+Agent가 실행되는 기기에서 Google Antigravity CLI에 로그인한 상태로 `agy usage --json`을 실행할 수 있으면 Usage+가 해당 계정의 할당량을 조회합니다. Hermes에서 아직 모델을 사용하지 않은 경우에도 **새로고침**을 누르면 **Google Antigravity** 항목이 나타납니다. Gemini와 Claude·GPT의 5시간 한도와 주간 한도는 각각 표시합니다. 초기화 시각을 받지 못한 항목은 **미확인**으로 남깁니다.
 
 - 로그인 상태는 `~/.gemini/antigravity-cli/antigravity-oauth-token` 파일의 존재로 감지합니다. CLI가 인증과 Google 조회를 처리합니다. Usage+는 이 조회를 위해 토큰을 복사하거나 모델에 프롬프트를 보내지 않습니다.
 - 실행 파일은 `~/.local/bin/agy`(Windows에서는 `agy.exe`) 또는 macOS와 Linux의 `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`에서 찾습니다. 계정 결과는 5분간 재사용하며 수동 새로고침에서는 다시 조회합니다.
 - `~/.local/state/agy-pool/state.json`이 있는 기기는 기존 풀 정보를 우선합니다. 풀과 별도 CLI의 로그인 계정을 섞지 않습니다. 원격 서버에 연결했다면 원격 Agent의 계정 정보가 표시됩니다.
-- 이 카드는 Antigravity의 모델별 사용 한도를 다룹니다. Google AI Studio의 프로젝트별 API 한도나 Google 계정 저장 공간을 포함하지 않습니다. [Google의 모델 할당량 안내](https://antigravity.google/docs/cli/commands/usage/)에서 기준을 확인할 수 있습니다.
+- 이 항목은 Antigravity의 모델별 사용 한도를 다룹니다. Google AI Studio의 프로젝트별 API 한도나 Google 계정 저장 공간을 포함하지 않습니다. [Google의 모델 할당량 안내](https://antigravity.google/docs/cli/commands/usage/)에서 기준을 확인할 수 있습니다.
 
 ## 공식 가격표 초기화 및 수동 갱신
 
@@ -143,7 +144,7 @@ Get-ScheduledTaskInfo -TaskName Hermes_UsagePlus_Prices
 - DeepSeek 원제공자 환산은 **PEAK 단가 기준 참고액**입니다. 사용 시간대·중국 공휴일을 소급 적용한 실제 청구액이 아닙니다. 날짜 없는 V4.1-Flash는 현재 공식 표의 같은 generation 참고 단가를 사용하며, 다른 날짜·generation 모델로 임의 치환하지 않습니다.
 - 계정 adapter: Nous, OpenAI Codex, Anthropic, OpenRouter, OpenCode Go, Google Antigravity. 실제 가용성은 인증과 서비스 응답에 따라 다릅니다. 현재 선택된 credential 기준이며 모든 계정 pool을 합산하지 않습니다.
 - Antigravity (`agy-gw`)는 로컬 pool 상태만 읽습니다. `gemini-5h`/`3p-5h`와 `gemini-weekly`/`3p-weekly` 등 명시된 버킷의 잔여량·reset을 각각 표시합니다. 모델별 쿼터를 5시간·주간 값으로 복제하지 않으며, 기간 정보가 없으면 **모델 쿼터 (기간 미확인)**로 표시합니다. 로컬 cache에 없는 기간별 한도를 얻기 위한 추가 네트워크 조회는 하지 않습니다.
-- Infron, Hive 등 검증된 balance adapter가 없는 서비스의 계정 카드는 표시하지 않습니다. 사용량 행 자체는 보존합니다. 공식 단가로 API 참고액만 계산하며 실제 청구액은 바꾸지 않습니다. 가격표·모델 대응·필수 cache 단가가 확인되지 않으면 환산 합계에서 제외합니다.
+- Infron, Hive 등 검증된 balance adapter가 없는 서비스의 계정 한도는 표시하지 않습니다. 사용량 행 자체는 보존합니다. 공식 단가로 API 참고액만 계산하며 실제 청구액은 바꾸지 않습니다. 가격표·모델 대응·필수 cache 단가가 확인되지 않으면 환산 합계에서 제외합니다.
 
 ## 안전 구조
 

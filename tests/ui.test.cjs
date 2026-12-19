@@ -20,11 +20,11 @@ const pricing = () => ({ updated_at: 1700000000, price_count: 1006, stale: false
 const summary = (overrides = {}) => ({ status: 'ok', fetched_at: 1700000000, period_days: 30, period_basis: 'session_started_at', models: [{ model: '<img src=x onerror=alert(1)>', provider: 'fixture', billing_mode: 'subscription', api_calls: 3, main_calls: 2, aux_calls: 1, sessions: 1, input_tokens: 100, output_tokens: 20, cache_read_tokens: 40, cache_write_tokens: 10, prompt_tokens: 150, reasoning_tokens: 5, cache_hit_pct: null, cache_status: 'unreported', actual_cost_usd: 0, estimated_cost_usd: null, api_value_usd: null, pricing_source: null, pricing_version: null, pricing_basis: null, pricing_provider: null, pricing_model: null, model_variants: ['<img src=x onerror=alert(1)>'], avg_tps: 2, avg_latency_s: 10, timing_samples: 1 }], totals: { api_calls: 3, input_tokens: 100, output_tokens: 20, prompt_tokens: 150, cache_read_tokens: 40, api_value_usd: null, priced_models: 0, models: 1 }, pricing: pricing(), warnings: ['테스트 경고'], ...overrides });
 const accounts = () => ({ status: 'ok', fetched_at: 1700000000, accounts: [{ provider: 'unsupported-provider', status: 'unsupported', source: null, fetched_at: null, plan: null, windows: [], details: [], reason: '공급자 미지원' }, { provider: 'working-provider', status: 'ok', source: 'provider', fetched_at: 1700000000, plan: 'Pro', windows: [{ label: '5시간', used_percent: 25, remaining_percent: 75, reset_at: '2026-01-01T00:00:00Z', scope: 'account', detail: '공유 한도' }], details: ['제공자 크레딧 잔액: USD 12'], reason: null }], warnings: [] });
 function atom(value) { const subs = new Set(); return { get: () => value, subscribe: cb => (subs.add(cb), () => subs.delete(cb)), set(v) { value = v; subs.forEach(cb => cb()); } }; }
-function loadDesktop(fetcher) {
+function loadDesktop(fetcher, clock = {}) {
   const contributions = [], options = [];
   const host = { state: { profile: atom('fixture-profile'), gateway: atom('open') } };
   const sdk = { host, gatewayActivationEpoch: () => host.epoch || 0, useValue: a => React.useSyncExternalStore(a.subscribe, a.get, a.get), useQuery: o => { options.push(o); return useQuery(o); }, ROUTES_AREA: 'routes', SIDEBAR_NAV_AREA: 'nav' };
-  const context = vm.createContext({ React, ...sdk, console, URL, AbortController, setTimeout, clearTimeout, setInterval, clearInterval });
+  const context = vm.createContext({ React, ...sdk, console, URL, AbortController, setTimeout, clearTimeout, setInterval, clearInterval, ...clock });
   const source = fs.readFileSync(path.join(base, 'desktop/plugin.js'), 'utf8').replace(/^import .*?;?\s*$/gm, '').replace('export default', 'globalThis.plugin =');
   vm.runInContext(source, context);
   context.plugin.register({ rest: fetcher, registerMany: c => contributions.push(...c) });
@@ -44,9 +44,9 @@ function text(ui) { return ui.container.textContent; }
 function button(ui, label) { return [...ui.container.querySelectorAll('button')].find(b => b.textContent.includes(label)); }
 async function click(ui, label) { await act(async () => button(ui, label).click()); await flush(); }
 function deferred() { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; }
-function loadDashboard(fetcher, timeout = setTimeout) {
+function loadDashboard(fetcher, timeout = setTimeout, clock = {}) {
   const registrations = [], slots = [], timers = new Map(); let id = 0;
-  const context = vm.createContext({ window: { __HERMES_PLUGIN_SDK__: { React, fetchJSON: fetcher }, __HERMES_PLUGINS__: { register: (...args) => registrations.push(args), registerSlot: (...args) => slots.push(args) } }, console, URL, AbortController, setInterval: (fn, ms) => { timers.set(++id, { fn, ms }); return id; }, clearInterval: id => timers.delete(id), setTimeout: timeout, clearTimeout });
+  const context = vm.createContext({ window: { __HERMES_PLUGIN_SDK__: { React, fetchJSON: fetcher }, __HERMES_PLUGINS__: { register: (...args) => registrations.push(args), registerSlot: (...args) => slots.push(args) } }, console, URL, AbortController, setInterval: (fn, ms) => { timers.set(++id, { fn, ms }); return id; }, clearInterval: id => timers.delete(id), setTimeout: timeout, clearTimeout, ...clock });
   vm.runInContext(fs.readFileSync(path.join(base, 'dashboard/dist/index.js'), 'utf8'), context);
   return { Page: registrations[0]?.[1], registrations, slots, timers };
 }
@@ -537,6 +537,139 @@ test('Google Antigravity quota renders without prior model use on both surfaces'
       assert.match(windows[0].textContent, /Gemini 5시간.*잔여 0%/);
       assert.match(windows[1].textContent, /Gemini 주간.*잔여 65%/);
       assert.match(windows[1].textContent, /초기화: 미확인/);
+    } finally { await ui.close(); }
+  }
+});
+
+function quotaClock() {
+  let now = Date.parse('2030-03-01T00:00:00Z');
+  const pending = new Map();
+  const clock = {
+    Date: class extends Date { static now() { return now; } },
+    setTimeout(fn, ms) { pending.set(fn, ms); return fn; },
+    clearTimeout(fn) { pending.delete(fn); }
+  };
+  return { clock, pending, async advance(ms) {
+    assert.equal(pending.size, 1, 'one timer for all visible quotas');
+    const [[run, delay]] = pending;
+    assert.ok(ms >= delay);
+    now += ms;
+    pending.delete(run);
+    await act(async () => run());
+    await flush();
+  } };
+}
+
+test('compact quota list keeps every window, credit and exact reset accessible on both surfaces', async () => {
+  for (const desktop of [true, false]) {
+    const { clock, pending } = quotaClock();
+    const data = accounts();
+    data.accounts = [
+      { provider: 'anthropic', status: 'ok', plan: 'Pro', source: 'test-source', windows: [
+        { label: 'Current week', remaining_percent: 78, used_percent: 22, reset_at: '2030-03-03T12:04:00+09:00' },
+        { label: 'Sonnet week', remaining_percent: 0, used_percent: 100, scope: 'model', reset_at: null },
+        { label: 'New quota', remaining_percent: null, reset_at: 'not a date', detail: '<script>noop()</script>' }
+      ] },
+      { provider: 'nous', status: 'ok', windows: [], details: [
+        'Subscription credits: $1,000.00', 'Top-up credits: $0.00', 'Total usable: $1,000.00',
+        'Renews: 2030-03-01T00:20:00Z', 'billing note'
+      ] },
+      { provider: 'openrouter', status: 'ok', windows: [
+        { label: 'API key quota', remaining_percent: 7.5, reset_at: '2030-03-01T01:00:00' }
+      ], details: ['Credits balance: unlimited'] }
+    ];
+    const fetcher = async path => path.includes('/summary') ? summary() : data;
+    const loader = desktop ? loadDesktop(fetcher, clock) : loadDashboard(fetcher, undefined, clock);
+    const ui = await mount(loader.Page, desktop);
+    try {
+      const panel = ui.container.querySelector('.usage-plus-quotas');
+      const rows = panel.querySelectorAll('.usage-plus-window');
+      assert.equal(rows.length, 8);
+      assert.equal(rows[0].querySelector('progress').value, 78, 'meter shows remaining, not usage');
+      assert.equal(rows[0].querySelector('time').textContent, '2일 3시간 4분');
+      assert.equal(rows[0].querySelector('time').dateTime, '2030-03-03T03:04:00.000Z');
+      assert.match(rows[1].textContent, /Sonnet 주간.*잔여 0%.*미확인/);
+      assert.equal(rows[1].querySelector('progress').value, 0);
+      assert.match(rows[2].textContent, /New quota.*잔여 미확인/);
+      assert.equal(rows[2].querySelector('progress, time'), null);
+      assert.match(rows[3].textContent, /구독 크레딧.*\$1,000\.00.*20분/);
+      assert.match(rows[4].textContent, /충전 크레딧.*\$0\.00/);
+      assert.match(rows[5].textContent, /사용 가능 합계.*\$1,000\.00/);
+      assert.match(rows[6].textContent, /API 키.*7\.5%.*미확인/);
+      assert.match(rows[7].textContent, /무제한/);
+      assert.doesNotMatch(panel.textContent, /test-source|billing note|모델 범위|사용 22%/);
+      await click(ui, '상세 정보');
+      assert.equal(button(ui, '상세 정보').getAttribute('aria-expanded'), 'true');
+      assert.match(panel.textContent, /test-source/);
+      assert.match(rows[0].textContent, /사용 22%.*초기화 .*2030/);
+      assert.match(rows[1].textContent, /모델 범위/);
+      assert.match(panel.textContent, /billing note/);
+      assert.equal(panel.querySelector('script'), null);
+      await click(ui, '상세 정보');
+      assert.doesNotMatch(panel.textContent, /test-source/);
+    } finally { await ui.close(); }
+    assert.equal(pending.size, 0);
+  }
+});
+
+test('one local countdown refreshes just accounts once on rollover and cleans up on both surfaces', async () => {
+  for (const desktop of [true, false]) {
+    const { clock, pending, advance } = quotaClock();
+    const calls = [];
+    const data = accounts();
+    const account = data.accounts[1];
+    account.windows = ['Session', 'Weekly'].map(label => ({
+      label, remaining_percent: 45, reset_at: clock.Date.now() / 1000 + 62
+    }));
+    const fetcher = async path => {
+      calls.push(path);
+      return path.includes('/summary') ? summary() : data;
+    };
+    const loader = desktop ? loadDesktop(fetcher, clock) : loadDashboard(fetcher, undefined, clock);
+    const ui = await mount(loader.Page, desktop);
+    try {
+      const times = () => [...ui.container.querySelectorAll('time')].map(t => t.textContent);
+      assert.equal(times().length, 2);
+      await advance(3000);
+      assert.deepEqual(times(), ['59초', '59초']);
+      await advance(58000);
+      assert.deepEqual(times(), ['1초', '1초']);
+      assert.equal(calls.length, 2);
+      await advance(1000);
+      assert.deepEqual(times(), ['갱신 대기', '갱신 대기']);
+      assert.equal(calls.length, 3);
+      assert.match(calls[2], /\/accounts\?refresh=true$/);
+      assert.equal(pending.size, 0, 'a late provider timestamp must not cause a refresh loop');
+    } finally { await ui.close(); }
+    assert.equal(pending.size, 0);
+  }
+});
+
+test('extra allowances stay visible and free-form account notes are never treated as limits', async () => {
+  const data = { status: 'ok', accounts: [
+    { provider: 'anthropic', status: 'ok', details: ['Extra usage: 12.50 / 25.00 USD', 'unrelated: $250.00'] },
+    { provider: 'openai-codex', status: 'ok', details: ['You have 1 reset banked - use /usage reset to activate'] },
+    { provider: 'opencode-go', status: 'ok', windows: [
+      { label: 'Rolling window', remaining_percent: 0 }, { label: 'Weekly', remaining_percent: 75 },
+      { label: 'Monthly', remaining_percent: 80 }
+    ] }
+  ] };
+  for (const desktop of [true, false]) {
+    const fetcher = async path => path.includes('/summary') ? summary() : data;
+    const loader = desktop ? loadDesktop(fetcher) : loadDashboard(fetcher);
+    const ui = await mount(loader.Page, desktop);
+    try {
+      const rows = ui.container.querySelectorAll('.usage-plus-window');
+      assert.equal(rows.length, 5);
+      assert.match(rows[0].textContent, /추가 사용.*잔여 12\.5 USD/);
+      assert.match(rows[1].textContent, /추가 초기화.*잔여 1회/);
+      assert.match(rows[2].textContent, /잔여 0%/);
+      assert.match(rows[3].textContent, /주간.*잔여 75%/);
+      assert.match(rows[4].textContent, /월간.*잔여 80%/);
+      assert.equal(ui.container.querySelectorAll('time').length, 0);
+      assert.doesNotMatch(text(ui), /unrelated/);
+      await click(ui, '상세 정보');
+      assert.match(text(ui), /unrelated: \$250.00/);
     } finally { await ui.close(); }
   }
 });
