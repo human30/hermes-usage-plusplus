@@ -13,9 +13,8 @@ from typing import Any
 
 ANTIGRAVITY_ALIASES = {'antigravity-oauth', 'antigravity-pool', 'google-antigravity', 'agy-gw'}
 GOOGLE_ULTRA = 'google-ai-ultra'
-
-
-SUPPORTED = {'nous', 'openai-codex', 'anthropic', 'openrouter', 'opencode-go', 'antigravity-oauth'}
+BACKGROUND_PROVIDERS = {'nous', 'openai-codex', 'anthropic', 'openrouter', 'opencode-go', 'antigravity-oauth'}
+SUPPORTED = BACKGROUND_PROVIDERS | {GOOGLE_ULTRA}
 
 
 def fetch_one(provider, *, home=None):

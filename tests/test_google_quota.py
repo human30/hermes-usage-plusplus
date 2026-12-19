@@ -181,6 +181,12 @@ class GoogleUltraTests(unittest.TestCase):
         self.assertIn('antigravity-oauth', names)
         self.assertFalse({'google-ai-ultra', 'google-account', 'solstice', 'gemini'} & names)
 
+    def test_google_rows_are_adjacent_in_the_same_order_as_after_a_poll(self):
+        providers = ['openai-codex', 'google-ai-ultra', 'anthropic', 'google-antigravity', 'nous']
+        data = accounts.collect_accounts(providers, fetch=lambda slug: {'provider': slug})
+        self.assertEqual([row['provider'] for row in data['accounts']], [
+            'anthropic', 'antigravity-oauth', 'google-ai-ultra', 'nous', 'openai-codex'])
+
     def test_unavailable_or_expired_and_invalid_quota_are_not_displayed(self):
         for bad in [None, True, 101, -1, '12', float('nan'), float('inf')]:
             self.window.used_percent = bad
