@@ -536,6 +536,23 @@ export const getAccountsData = (): AccountsData => {
         reason: null
       },
       {
+        provider: 'google-ai-ultra',
+        status: 'ok',
+        source: 'Hermes · Google AI Ultra',
+        fetched_at: Math.floor(now / 1000),
+        plan: null,
+        windows: [{
+          label: 'Monthly allowance',
+          used_percent: 18.7,
+          remaining_percent: 81.3,
+          reset_at: new Date(now + 12.5 * 86400000).toISOString(),
+          scope: 'account',
+          detail: null
+        }],
+        details: ['Share of usage · gemini-helium 65% · gemini-3.8-flash 35%'],
+        reason: null
+      },
+      {
         provider: 'openai-codex',
         status: 'ok',
         source: 'OpenAI Developer Console',

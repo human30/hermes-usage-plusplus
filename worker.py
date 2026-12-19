@@ -75,8 +75,8 @@ def summary(home, days):
     return result
 
 
-def accounts(home):
-    from accounts import ANTIGRAVITY_ALIASES, SUPPORTED, antigravity_available, collect_accounts
+def accounts(home, *, background=False):
+    from accounts import ANTIGRAVITY_ALIASES, GOOGLE_ULTRA, SUPPORTED, antigravity_available, collect_accounts
     from hermes_cli.config import load_config_readonly
     from usage_core import open_readonly
     from contextlib import closing
@@ -94,7 +94,11 @@ def accounts(home):
     except Exception:
         pass  # Existing account adapters remain useful without a session database.
     # Unknown names have no adapter. Avoid creating futures for arbitrary route IDs.
-    return collect_accounts(providers & (SUPPORTED | ANTIGRAVITY_ALIASES), home=home)
+    providers &= SUPPORTED | ANTIGRAVITY_ALIASES
+    # Never let a configured alias or past usage opt this provider into polling.
+    if not background:
+        providers.add(GOOGLE_ULTRA)
+    return collect_accounts(providers, home=home)
 
 
 def main():
@@ -102,6 +106,7 @@ def main():
     parser.add_argument('kind',choices=['summary','accounts','prices','pricing-status'])
     parser.add_argument('--home',type=Path)
     parser.add_argument('--days',type=int,default=30)
+    parser.add_argument('--background', action='store_true')
     args=parser.parse_args()
     home = args.home
     if home is None:
@@ -118,7 +123,7 @@ def main():
             if exc.name != 'hermes_constants':
                 raise
     if args.kind=='summary': return summary(home,max(1,min(365,args.days)))
-    if args.kind=='accounts': return accounts(home)
+    if args.kind=='accounts': return accounts(home, background=args.background)
     from pricing_catalog import refresh_prices, status
     if args.kind=='prices':
         refresh_prices(home)

@@ -153,4 +153,19 @@ class IsolationTests(unittest.TestCase):
             bridge.fetch_snapshot('summary', 31)
             self.assertIn('runtime-extra-package-path', run.call_args.kwargs['env']['PYTHONPATH'])
 
+    def test_background_accounts_cache_never_replays_or_polls_the_explicit_login(self):
+        import bridge
+        from unittest.mock import patch
+        def load(args, **kwargs):
+            return {'status': 'ok', 'explicit': '--background' not in args}
+        with patch.object(bridge, 'CACHE', bridge.SnapshotCache()), patch.object(
+                bridge, 'run_child', side_effect=load) as run:
+            self.assertTrue(bridge.fetch_snapshot('accounts')['explicit'])
+            self.assertFalse(bridge.fetch_snapshot('accounts', background=True)['explicit'])
+            self.assertFalse(bridge.fetch_snapshot('accounts', background=True)['explicit'])
+            self.assertTrue(bridge.fetch_snapshot('accounts')['explicit'])
+            self.assertEqual(run.call_count, 3)
+            self.assertFalse(bridge.fetch_snapshot('accounts', background=True, refresh=True)['explicit'])
+            self.assertEqual(run.call_count, 4)
+
 if __name__ == '__main__': unittest.main()

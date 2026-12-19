@@ -26,7 +26,7 @@ class SnapshotCache:
             return {**prior[1], 'status': 'stale', 'error': reason}
         return error_result(reason)
 
-    def get(self, key, loader, *, ttl=60, queue_timeout=0):
+    def get(self, key, loader, *, ttl=60, queue_timeout=0, retain=True):
         with self._guard:
             cached = self._values.get(key)
             if cached and time.monotonic() - cached[0] < ttl:
@@ -63,12 +63,12 @@ class SnapshotCache:
             except Exception:
                 result = error_result('Request failed')
             with self._guard:
-                if result.get('status') == 'ok':
+                if result.get('status') != 'ok':
+                    result = self._failure(key, result.get('error') or 'Request failed')
+                elif retain:
                     if len(self._values) >= 32 and key not in self._values:
                         self._values.pop(next(iter(self._values)))
                     self._values[key] = (time.monotonic(), result)
-                else:
-                    result = self._failure(key, result.get('error') or 'Request failed')
             shared.set_result(result)
             return result
         finally:
@@ -81,14 +81,15 @@ class SnapshotCache:
 CACHE = SnapshotCache()
 
 
-def fetch_snapshot(kind, days=30, *, refresh=False):
+def fetch_snapshot(kind, days=30, *, refresh=False, background=False):
     import sys
     import hermes_constants
     from tools.environments.local import served_profile_child_env
     home = Path(hermes_constants.get_hermes_home())
     if kind not in {'summary','accounts','pricing-status'}:
         return error_result('Unsupported request')
-    key = (str(home.resolve()), kind, days if kind=='summary' else 0)
+    background = kind == 'accounts' and background
+    key = (str(home.resolve()), kind, days if kind=='summary' else 0, background)
     def load():
         env = served_profile_child_env(target_home=home, inherit_credentials=kind == 'accounts')
         env['PYTHONDONTWRITEBYTECODE'] = '1'
@@ -97,9 +98,14 @@ def fetch_snapshot(kind, days=30, *, refresh=False):
         env['PYTHONIOENCODING'] = 'utf-8'
         command = [sys.executable, str(Path(__file__).with_name('worker.py')), kind,
                    '--home', str(home), '--days', str(days)]
+        if background:
+            command.append('--background')
         return run_child(command, timeout=30, env=env, scratch=home/'cache'/'scratch')
-    ttl = 300 if kind == 'accounts' else 60
-    return CACHE.get(key, load, ttl=0 if refresh else ttl, queue_timeout=6)
+    ttl = 300 if background else 60
+    # An explicit read can contain a Google allowance tied to a particular login.
+    # Coalesce concurrent requests, but never reuse it after the view closes.
+    return CACHE.get(key, load, ttl=0 if refresh else ttl, queue_timeout=6,
+                     retain=kind != 'accounts' or background)
 
 
 def error_result(reason):

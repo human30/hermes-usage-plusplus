@@ -555,9 +555,16 @@ function quotaClock() {
     setTimeout(fn, ms) { pending.set(fn, ms); return fn; },
     clearTimeout(fn) { pending.delete(fn); }
   };
-  return { clock, pending, async advance(ms) {
-    assert.equal(pending.size, 1, 'one timer for all visible quotas');
-    const [[run, delay]] = pending;
+  return { clock, pending, async advance(ms, dashboardRequestPending = false) {
+    // Dashboard also has a 45s network deadline during an in-flight poll.
+    const timers = [...pending];
+    if (dashboardRequestPending) {
+      const deadline = timers.findIndex(([, delay]) => delay === 45000);
+      assert.notEqual(deadline, -1);
+      timers.splice(deadline, 1);
+    }
+    assert.equal(timers.length, 1, 'one timer for all visible quotas');
+    const [[run, delay]] = timers;
     assert.ok(ms >= delay);
     now += ms;
     pending.delete(run);
@@ -644,7 +651,7 @@ test('one local countdown refreshes just accounts once on rollover and cleans up
       await advance(1000);
       assert.deepEqual(times(), ['Updating', 'Updating']);
       assert.equal(calls.length, 3);
-      assert.match(calls[2], /\/accounts\?refresh=true$/);
+      assert.match(calls[2], /\/accounts\?background=true&refresh=true$/);
       assert.equal(pending.size, 0, 'a late provider timestamp must not cause a refresh loop');
     } finally { await ui.close(); }
     assert.equal(pending.size, 0);
@@ -696,7 +703,7 @@ test('opening a cached quota after a reset refreshes it once without reloading u
     try {
       await flush();
       assert.equal(calls.filter(p => p.includes('/summary')).length, 1);
-      assert.equal(calls.filter(p => p.endsWith('/accounts?refresh=true')).length, 1);
+      assert.equal(calls.filter(p => p.endsWith('/accounts?background=true&refresh=true')).length, 1);
       assert.equal(pending.size, 0);
       await click(ui, 'Details');
       assert.equal(calls.length, 3);
@@ -744,6 +751,116 @@ test('model details, search and the compact English summary use existing data on
       await click(ui, 'More metrics');
       assert.equal(table.hasAttribute('data-detailed'), false);
       assert.equal(calls.length, 2);
+    } finally { await ui.close(); }
+  }
+});
+
+test('Hermes monthly allowance stays distinct from Antigravity across background polls and login changes', async () => {
+  for (const desktop of [true, false]) {
+    const { clock } = quotaClock();
+    const calls = [];
+    let signedIn = true;
+    const fetcher = async path => {
+      if (path.includes('/summary')) return summary();
+      calls.push(path);
+      const data = accounts();
+      data.accounts = [{ provider: 'antigravity-oauth', status: 'ok', windows: [
+        { label: 'Gemini weekly', remaining_percent: calls.length === 1 ? 70 : 60 }
+      ] }];
+      if (signedIn && !path.includes('background=true')) {
+        data.accounts.push({ provider: 'google-ai-ultra', status: 'ok', windows: [
+          { label: 'Monthly allowance', remaining_percent: 88.4, used_percent: 11.6, reset_at: '2030-03-13T10:00:00Z' }
+        ], details: ['Share of usage · gemini-test 100%'] });
+      }
+      return data;
+    };
+    const loader = desktop ? loadDesktop(fetcher, clock) : loadDashboard(fetcher, undefined, clock);
+    const ui = await mount(loader.Page, desktop);
+    const panel = () => ui.container.querySelector('.usage-plus-quotas');
+    try {
+      assert.match(panel().textContent, /Google Antigravity.*Gemini weekly.*70%/);
+      assert.match(panel().textContent, /Google AI Ultra.*Monthly \(Hermes\).*88.4%.*12d 10h/);
+      assert.doesNotMatch(text(ui), /Share of usage/);
+      await click(ui, 'Details');
+      assert.match(text(ui), /Share of usage · gemini-test 100%/);
+      assert.equal(panel().querySelectorAll('progress').length, 2);
+      await act(async () => {
+        if (desktop) await ui.client.refetchQueries({ predicate: query => query.queryKey.includes('accounts') });
+        else await [...loader.timers.values()].find(t => t.ms === 300000).fn();
+      });
+      await flush();
+      assert.ok(calls[1].endsWith('/accounts?background=true'));
+      assert.match(panel().textContent, /Gemini weekly.*60%/);
+      assert.match(panel().textContent, /Monthly \(Hermes\).*88.4%/);
+      signedIn = false;
+      await click(ui, 'Refresh');
+      assert.ok(calls[2].endsWith('/accounts?refresh=true'));
+      assert.doesNotMatch(panel().textContent, /Google AI Ultra|gemini-test/);
+      assert.match(panel().textContent, /Google Antigravity/);
+    } finally { await ui.close(); }
+  }
+});
+
+test('the monthly reset fetches the new Google allowance once on both surfaces', async () => {
+  for (const desktop of [true, false]) {
+    const { clock, advance } = quotaClock();
+    const calls = [];
+    const fetcher = async path => {
+      if (path.includes('/summary')) return summary();
+      calls.push(path);
+      const data = accounts();
+      data.fetched_at = clock.Date.now() / 1000;
+      data.accounts = [{ provider: 'google-ai-ultra', status: 'ok', windows: [
+        { label: 'Monthly allowance', remaining_percent: calls.length === 1 ? 0 : 100,
+          reset_at: data.fetched_at + (calls.length === 1 ? 1 : 86400) }
+      ] }];
+      return data;
+    };
+    const loader = desktop ? loadDesktop(fetcher, clock) : loadDashboard(fetcher, undefined, clock);
+    const ui = await mount(loader.Page, desktop);
+    try {
+      assert.match(text(ui), /Monthly \(Hermes\).*Remaining 0%.*1s/);
+      await advance(1000);
+      assert.equal(calls.length, 2);
+      assert.ok(calls[1].endsWith('/accounts?refresh=true'));
+      assert.match(text(ui), /Monthly \(Hermes\).*Remaining 100%.*1d/);
+    } finally { await ui.close(); }
+  }
+});
+
+test('a background poll crossing the monthly reset cannot leave the old allowance stuck', async () => {
+  for (const desktop of [true, false]) {
+    const { clock, advance } = quotaClock();
+    const background = deferred();
+    const calls = [];
+    const fetcher = async path => {
+      if (path.includes('/summary')) return summary();
+      calls.push(path);
+      if (path.includes('background=true')) return background.promise;
+      const at = clock.Date.now() / 1000;
+      return {status: 'ok', fetched_at: at, accounts: [{
+        provider: 'google-ai-ultra', status: 'ok', fetched_at: at, windows: [
+          {label: 'Monthly allowance', remaining_percent: calls.length === 1 ? 7 : 100,
+           reset_at: at + (calls.length === 1 ? 1 : 86400)}
+        ]
+      }]};
+    };
+    const loader = desktop ? loadDesktop(fetcher, clock) : loadDashboard(fetcher, undefined, clock);
+    const ui = await mount(loader.Page, desktop);
+    try {
+      await act(async () => {
+        if (desktop) void ui.client.refetchQueries({ predicate: q => q.queryKey.includes('accounts') });
+        else void [...loader.timers.values()].find(t => t.ms === 300000).fn();
+      });
+      await flush();
+      await advance(1000, !desktop);
+      assert.equal(calls.length, 2);
+      await act(async () => background.resolve({status: 'ok', fetched_at: clock.Date.now()/1000, accounts: []}));
+      await flush();
+      await flush();
+      assert.equal(calls.length, 3);
+      assert.ok(calls[2].endsWith('/accounts?refresh=true'));
+      assert.match(text(ui), /Monthly \(Hermes\).*Remaining 100%/);
     } finally { await ui.close(); }
   }
 });

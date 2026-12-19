@@ -21,8 +21,8 @@ async def summary(days: int = Query(30, ge=1, le=365), refresh: bool = False):
 
 
 @router.get('/accounts')
-async def accounts(refresh: bool = False):
-    return await asyncio.to_thread(_bridge.fetch_snapshot, 'accounts', refresh=refresh)
+async def accounts(refresh: bool = False, background: bool = False):
+    return await asyncio.to_thread(_bridge.fetch_snapshot, 'accounts', refresh=refresh, background=background)
 
 
 @router.get('/pricing')
