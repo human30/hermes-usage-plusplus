@@ -25,7 +25,7 @@ def fetch_one(provider, *, home=None):
             return fetch_antigravity_pool(home=home)
         return _fetch_antigravity_cli()
     if provider not in SUPPORTED:
-        return unavailable(provider, 'unsupported', '검증된 계정 쿼터·잔액 조회 adapter가 없습니다. 로컬 사용량에서 잔액을 추정하지 않습니다.')
+        return unavailable(provider, 'unsupported', 'This provider has no supported quota or balance lookup.')
     if provider == 'nous':
         # Hermes 1.x moved the Portal helper out of the account_usage facade.
         # Keep that private dependency off every other provider's import path.
@@ -132,8 +132,8 @@ def _cli_windows(payload):
                 except ValueError:
                     reset = None
             remaining = round(100 * fraction, 1)
-            label = '5시간' if period == '5h' else '주간'
-            readings[key] = dict(label=f'{family} {label} 한도 (현재 계정)',
+            label = '5h' if period == '5h' else 'weekly'
+            readings[key] = dict(label=f'{family} {label}',
                                  used_percent=round(100 - remaining, 1), remaining_percent=remaining,
                                  reset_at=reset, scope='account', detail=None)
     return [readings[k] for k in _CLI_WINDOWS if k in readings]
@@ -160,7 +160,7 @@ def _fetch_antigravity_cli():
             raise ValueError('missing quota')
     except (OSError, subprocess.TimeoutExpired, ValueError, RecursionError):
         return unavailable('antigravity-oauth', 'error',
-                           'Google Antigravity 한도를 읽지 못했습니다. agy usage로 로그인과 연결을 확인하세요.')
+                           'Could not load Google Antigravity quotas. Run agy usage to check the connection and sign-in.')
     return dict(provider='antigravity-oauth', status='ok', source='Google Antigravity CLI',
                 fetched_at=time.time(), plan=None, windows=windows, details=[], reason=None)
 
@@ -169,20 +169,20 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
     """Read local agy-pool state.json (zero network, strictly read-only)."""
     state_path = _pool_path()
     if not state_path.is_file():
-        return unavailable('antigravity-oauth', 'unavailable', '로컬 풀 상태 파일(~/.local/state/agy-pool/state.json)이 없습니다.')
+        return unavailable('antigravity-oauth', 'unavailable', 'No local pool state at ~/.local/state/agy-pool/state.json.')
     try:
         with state_path.open('r', encoding='utf-8') as f:
             data = json.load(f)
     except (OSError, ValueError, RecursionError):
-        return unavailable('antigravity-oauth', 'error', '풀 상태 파일을 읽을 수 없습니다.')
+        return unavailable('antigravity-oauth', 'error', 'Could not read the pool state.')
     if not isinstance(data, dict):
-        return unavailable('antigravity-oauth', 'error', '풀 상태 파일 형식이 올바르지 않습니다.')
+        return unavailable('antigravity-oauth', 'error', 'Invalid pool state format.')
 
     raw_queue = data.get('queue')
     queue = list(dict.fromkeys(item for item in raw_queue if isinstance(item, str) and item)) if isinstance(raw_queue, list) else []
     accounts_data = _mapping(data.get('accounts'))
     if not queue and not accounts_data:
-        return unavailable('antigravity-oauth', 'unavailable', '풀에 등록된 계정이 없습니다.')
+        return unavailable('antigravity-oauth', 'unavailable', 'The pool contains no accounts.')
 
     current = data.get('current') if isinstance(data.get('current'), str) else None
     if not current:
@@ -275,7 +275,7 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
 
         for family, short, weekly, model_names in families:
             periods = []
-            for period, names in (('5시간', short), ('주간', weekly)):
+            for period, names in (('5h', short), ('weekly', weekly)):
                 entry = find(names, (groups,))
                 if entry:
                     periods.append((period, *entry))
@@ -287,14 +287,14 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
 
     def masked(identity):
         if not identity:
-            return '미지정'
+            return 'Unassigned'
         local, sep, domain = identity.partition('@')
         return (local[:2] + ('***' if len(local) > 2 else '') + '@' + domain[:2] + '***'
                 if sep else safe_text(identity))
 
     windows, details = [], [
-        '5시간·주간 한도는 명시된 기간 버킷만 표시합니다. 모델 쿼터에서 추정하지 않습니다.',
-        safe_text(f'활성 계정: {masked(current)} (풀 대기열 {len(queue)}개 계정)'),
+        'Only named windows are shown as 5h or weekly quotas.',
+        safe_text(f'Active account {masked(current)} · Pool size {len(queue)}'),
     ]
     has_readings = False
     for identity in dict.fromkeys([current, *queue]):
@@ -306,20 +306,20 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
             labels = []
             for period, name, percent, reset in periods:
                 has_readings = True
-                labels.append(f"{period or '기간 미확인'} {percent:.1f}%")
+                labels.append(f"{period or 'unknown window'} {percent:.1f}%")
                 if active:
-                    label = f'{family} {period} 한도 (현재 계정)' if period else f'{family} 모델 쿼터 (기간 미확인)'
+                    label = f'{family} {period}' if period else f'{family} model quota (unknown window)'
                     windows.append(dict(label=label, used_percent=round(100 - percent, 1),
                                         remaining_percent=percent, reset_at=reset,
                                         scope='account' if period else 'model', detail=name))
             if labels or family != 'Argon':
-                parts.append(f"{family} [{' · '.join(labels) or '미확인'}]")
+                parts.append(f"{family} [{' · '.join(labels) or 'Unknown'}]")
         tag = ' [Active]' if active else ''
         details.append(safe_text(f'{masked(identity)}{tag} · ' + ' · '.join(parts)))
 
     interval = q.get('intervalMinutes')
     if type(interval) in (int, float) and 0 < interval <= 1440:
-        details.append(f'동기화 주기: {interval}분')
+        details.append(f'Sync every {interval}m')
 
     # Local 7-day session usage for Google/antigravity account if state.db exists
     has_usage = False
@@ -352,7 +352,7 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
                     pass
         if tot_cnt:
             has_usage = True
-            details.append(safe_text(f'로컬 최근 7일 사용: 세션 {tot_cnt}개 · 입력 {tot_in:,} tokens · 출력 {tot_out:,} tokens'))
+            details.append(safe_text(f'Last 7 days · Sessions {tot_cnt} · Input {tot_in:,} tokens · Output {tot_out:,} tokens'))
     except Exception:
         pass
 
@@ -371,7 +371,7 @@ def fetch_antigravity_pool(*, home=None) -> dict[str, Any]:
     return dict(
         provider='antigravity-oauth',
         status='ok',
-        source='agy-gw pool state (로컬)',
+        source='Local agy-gw pool',
         fetched_at=fetched_epoch,
         plan='Antigravity Gateway Pool',
         windows=windows,
@@ -396,15 +396,15 @@ def collect_accounts(providers, *, home=None, fetch=None, budget=22) -> dict[str
         try:
             result[name] = future.result()
         except Exception:
-            result[name] = unavailable(name, 'error', '서비스 조회 실패. 인증·네트워크·서비스 상태를 확인하세요.')
+            result[name] = unavailable(name, 'error', 'Check your sign-in, connection and provider status.')
     for future in pending:
         future.cancel()
-        result[futures[future]] = unavailable(futures[future], 'error', '서비스 조회 시간 초과')
+        result[futures[future]] = unavailable(futures[future], 'error', 'Provider request timed out.')
     executor.shutdown(wait=False, cancel_futures=True)
     # Production caller is a bounded one-shot process, which exits after serializing this result.
     return dict(status='ok', fetched_at=time.time(), accounts=[result[n] for n in names],
-                warnings=['서비스가 반환한 계정 전체 값입니다. Hermes 외부 사용도 포함될 수 있습니다.',
-                          '동일 provider의 여러 계정 중 현재 Hermes가 선택한 자격 증명 기준입니다.'])
+                warnings=['Provider quotas may include activity outside Hermes.',
+                          'Quotas use the active account for each provider.'])
 
 
 def safe_text(value):
@@ -416,7 +416,7 @@ def safe_text(value):
     return text
 
 
-def unavailable(provider, status='unavailable', reason='인증 정보 또는 서비스 사용량 응답을 확인할 수 없습니다.'):
+def unavailable(provider, status='unavailable', reason='Could not verify sign-in or retrieve usage.'):
     return dict(provider=provider, status=status, source=None, fetched_at=None, plan=None,
                 windows=[], details=[], reason=reason)
 

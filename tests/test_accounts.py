@@ -59,11 +59,11 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual(result['status'], 'ok')
         self.assertEqual(len(result['windows']), 1)
         window = result['windows'][0]
-        self.assertIn('기간 미확인', window['label'])
+        self.assertIn('unknown window', window['label'])
         self.assertEqual(window['scope'], 'model')
         self.assertEqual(window['remaining_percent'], 23)
         self.assertEqual(window['reset_at'], quota['resetTime'])
-        self.assertTrue(any('5시간' in d and '주간' in d for d in result['details']))
+        self.assertTrue(any('5h' in d and 'weekly' in d for d in result['details']))
 
     def test_named_windows_keep_independent_values_and_resets(self):
         result = self.pool_view({
@@ -80,15 +80,15 @@ class AccountsTests(unittest.TestCase):
         })
         windows = {w['label']: w for w in result['windows']}
         for label, remaining, reset in [
-            ('Gemini 5시간 한도 (현재 계정)', 80, 'short'),
-            ('Gemini 주간 한도 (현재 계정)', 20, 'long'),
-            ('Claude 5시간 한도 (현재 계정)', 70, 'claude-short'),
-            ('Claude 주간 한도 (현재 계정)', 10, 'claude-long'),
-            ('Argon 주간 한도 (현재 계정)', 0, 'argon-long'),
+            ('Gemini 5h', 80, 'short'),
+            ('Gemini weekly', 20, 'long'),
+            ('Claude 5h', 70, 'claude-short'),
+            ('Claude weekly', 10, 'claude-long'),
+            ('Argon weekly', 0, 'argon-long'),
         ]:
             self.assertEqual(windows[label]['remaining_percent'], remaining)
             self.assertEqual(windows[label]['reset_at'], reset)
-        self.assertFalse(any('기간 미확인' in label for label in windows))
+        self.assertFalse(any('unknown window' in label for label in windows))
 
     def test_invalid_or_ambiguous_buckets_are_not_presented_as_quota(self):
         for bucket in [None, [], {'remaining_fraction': True},
@@ -107,7 +107,7 @@ class AccountsTests(unittest.TestCase):
         result = self.pool_view({'groups': [{'name': 'claude-sonnet-4-6', 'buckets': [
             {'remaining_fraction': 0.4, 'reset_time': 'model-reset'}]}]})
         self.assertEqual(len(result['windows']), 1)
-        self.assertEqual(result['windows'][0]['label'], 'Claude 모델 쿼터 (기간 미확인)')
+        self.assertEqual(result['windows'][0]['label'], 'Claude model quota (unknown window)')
         self.assertEqual(result['windows'][0]['remaining_percent'], 40)
 
     def test_null_alias_does_not_hide_a_valid_named_bucket(self):
@@ -138,11 +138,11 @@ class AccountsTests(unittest.TestCase):
         windows = {w['label']: w for w in result['windows']}
         self.assertEqual(len(windows), 5)
         for label, remaining, reset in [
-            ('Gemini 5시간 한도 (현재 계정)', 95, 'g-short'),
-            ('Gemini 주간 한도 (현재 계정)', 25, 'g-long'),
-            ('Claude 5시간 한도 (현재 계정)', 80, 'c-short'),
-            ('Claude 주간 한도 (현재 계정)', 35, 'c-long'),
-            ('Argon 주간 한도 (현재 계정)', 0, None),
+            ('Gemini 5h', 95, 'g-short'),
+            ('Gemini weekly', 25, 'g-long'),
+            ('Claude 5h', 80, 'c-short'),
+            ('Claude weekly', 35, 'c-long'),
+            ('Argon weekly', 0, None),
         ]:
             self.assertEqual(windows[label]['remaining_percent'], remaining)
             self.assertEqual(windows[label]['used_percent'], 100 - remaining)
@@ -204,7 +204,7 @@ class AccountsTests(unittest.TestCase):
                 res = accounts.fetch_one('antigravity-oauth', home=profile_dir)
                 self.assertEqual(res['status'], 'ok')
                 details = res.get('details') or []
-                self.assertTrue(any('세션 1개 · 입력 500 tokens · 출력 50 tokens' in str(d) for d in details))
+                self.assertTrue(any('Sessions 1 · Input 500 tokens · Output 50 tokens' in str(d) for d in details))
 
 
     def test_current_hermes_keeps_other_adapters_independent_of_nous(self):
@@ -228,13 +228,13 @@ class AccountsTests(unittest.TestCase):
             self.assertEqual(len(result['windows']), 2)
             for window in result['windows']:
                 self.assertEqual(window['scope'], 'model')
-                self.assertIn('기간 미확인', window['label'])
+                self.assertIn('unknown window', window['label'])
             line = next(line for line in result['details'] if '[Active]' in line)
             self.assertIn('28.0%', line)
             self.assertNotIn('100.0%', line)
-            self.assertNotIn('5시간', line)
-            self.assertNotIn('주간', line)
-            self.assertIn('Claude [미확인]', line)
+            self.assertNotIn('5h', line)
+            self.assertNotIn('weekly', line)
+            self.assertIn('Claude [Unknown]', line)
 
     def test_pool_without_measured_quota_or_usage_is_unavailable(self):
         self.assertEqual(self.pool_view({})['status'], 'unavailable')
@@ -265,8 +265,8 @@ class AccountsTests(unittest.TestCase):
         acc_line = [d for d in details if 'fixture [Active]' in d]
         self.assertTrue(len(acc_line) == 1)
         line = acc_line[0]
-        self.assertIn('Gemini [5시간 80.0% · 주간 20.0%]', line)
-        self.assertIn('Claude [5시간 70.0% · 주간 10.0%]', line)
+        self.assertIn('Gemini [5h 80.0% · weekly 20.0%]', line)
+        self.assertIn('Claude [5h 70.0% · weekly 10.0%]', line)
 
 
 if __name__ == '__main__': unittest.main()

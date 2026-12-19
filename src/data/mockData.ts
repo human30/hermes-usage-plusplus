@@ -455,14 +455,14 @@ export const getSummaryData = (days: PeriodDays): SummaryData => {
     models,
     totals,
     warnings: [
-      '최근 선택 기간에 시작한 세션의 전체 생애 누적 사용량입니다 (session_started_at 기준).',
-      '정확한 일별 지출이 아니며 Hermes 외부에서 발생한 사용량은 집계에서 제외됩니다.',
-      'API 환산은 공식 가격표의 기본 구간 단가 기준 참고 추정액이며, 실제 청구액이 아닙니다.'
+      'Totals cover sessions started in the selected period.',
+      'Totals exclude activity outside Hermes.',
+      'API value uses standard catalog rates.'
     ],
     pricing: {
       price_count: 148,
       stale: false,
-      notice: '가격표는 매일 06:15 로컬 시간에 자동 갱신합니다. 단가 미확인 모델은 환산 합계에서 제외합니다.',
+      notice: 'Prices refresh daily at 6:15 AM local time. Totals exclude unpriced models.',
       sources: {
         'Nous Research': { status: 'ok', checked_at: Math.floor(Date.now() / 1000) - 3600 * 5, count: 18, stale: false, url: 'https://inference-api.nousresearch.com/v1/models' },
         'OpenRouter': { status: 'ok', checked_at: Math.floor(Date.now() / 1000) - 3600 * 5, count: 64, stale: false, url: 'https://openrouter.ai/api/v1/models' },
@@ -489,20 +489,20 @@ export const getAccountsData = (): AccountsData => {
       {
         provider: 'antigravity-oauth',
         status: 'ok',
-        source: 'agy-gw pool state (로컬)',
+        source: 'Local agy-gw pool',
         fetched_at: Math.floor(now / 1000) - 120,
         plan: 'Antigravity Gateway Pool',
         windows: [
           {
-            label: 'Gemini 5시간 한도 (현재 계정)',
+            label: 'Gemini 5h',
             used_percent: 28.4,
             remaining_percent: 71.6,
             reset_at: resetIn5h,
             scope: 'account',
-            detail: 'Gemini 2.5 Pro / Flash 자동 순환'
+            detail: 'Gemini 2.5 Pro / Flash automatic rotation'
           },
           {
-            label: 'Claude 5시간 한도 (현재 계정)',
+            label: 'Claude 5h',
             used_percent: 36.8,
             remaining_percent: 63.2,
             reset_at: resetIn5h,
@@ -510,7 +510,7 @@ export const getAccountsData = (): AccountsData => {
             detail: 'Claude Sonnet 3.7 / Opus'
           },
           {
-            label: 'Gemini 주간 한도 (현재 계정)',
+            label: 'Gemini weekly',
             used_percent: 41.2,
             remaining_percent: 58.8,
             reset_at: resetInWeekly,
@@ -518,7 +518,7 @@ export const getAccountsData = (): AccountsData => {
             detail: 'Gemini Weekly WTU Bucket'
           },
           {
-            label: 'Argon 주간 한도 (현재 계정)',
+            label: 'Argon weekly',
             used_percent: 18.0,
             remaining_percent: 82.0,
             reset_at: resetInWeekly,
@@ -527,11 +527,11 @@ export const getAccountsData = (): AccountsData => {
           }
         ],
         details: [
-          '활성 계정: dev_master@gm*** (풀 총 4개 계정 자동 로테이션 가용)',
+          'Active account dev_master@gm*** · Pool size 4',
           'dev_master@gm*** [Active] · Gemini 71.6% · Claude 63.2%',
           'worker_node01@gm*** · Gemini 98.4% · Claude 94.0%',
           'backup_team@gm*** · Gemini 100.0% · Claude 100.0%',
-          '동기화 주기: 30분 (Jitter 적용 ±15분)'
+          'Sync every 30m (±15m)'
         ],
         reason: null
       },
@@ -543,17 +543,17 @@ export const getAccountsData = (): AccountsData => {
         plan: 'Tier 4 Organization Pro',
         windows: [
           {
-            label: 'OpenAI 일일 조직 쿼터 (TPM / RPM)',
+            label: 'Daily TPM / RPM',
             used_percent: 19.5,
             remaining_percent: 80.5,
             reset_at: resetInCodex,
             scope: 'account',
-            detail: 'GPT-4o, o3-mini 조직 공용 풀'
+            detail: 'GPT-4o, o3-mini shared organization quota'
           }
         ],
         details: [
-          '제공자 크레딧 잔액: USD $84.20',
-          '월간 지출 한도 (Hard Cap): USD $250.00'
+          'Credits balance: $84.20',
+          'Monthly spending limit of $250.00'
         ],
         reason: null
       },
@@ -565,8 +565,8 @@ export const getAccountsData = (): AccountsData => {
         plan: 'Pay-as-you-go',
         windows: [],
         details: [
-          '제공자 선불 크레딧 잔액: USD $42.50',
-          '자동 충전 (Auto-recharge): 활성화 (임계치 $10 미만 시 $50 충전)'
+          'Credits balance: $42.50',
+          'Automatic $50 top-up below $10'
         ],
         reason: null
       },
@@ -580,12 +580,12 @@ export const getAccountsData = (): AccountsData => {
         plan: null,
         windows: [],
         details: [],
-        reason: '검증된 계정 쿼터·잔액 조회 adapter가 없습니다.'
+        reason: 'This provider has no supported quota or balance lookup.'
       }
     ],
     warnings: [
-      '서비스가 반환한 계정 전체 값입니다. Hermes 외부 사용도 포함될 수 있습니다.',
-      '동일 provider의 여러 계정 중 현재 Hermes가 선택한 자격 증명 기준입니다.'
+      'Provider quotas may include activity outside Hermes.',
+      'Quotas use the active account for each provider.'
     ]
   };
 };

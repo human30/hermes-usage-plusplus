@@ -147,7 +147,7 @@ class MaintenanceTests(unittest.TestCase):
         row, = summary['models']
         self.assertEqual((row['provider'], row['model'], row['api_calls']), ('aistudio2api', name, 2))
         self.assertEqual(row['pricing_reference_adjustments'], ['search_grounding'])
-        self.assertTrue(any('Google 검색 요금은 포함하지 않습니다' in w for w in summary['warnings']))
+        self.assertTrue(any('exclude Google Search fees' in w for w in summary['warnings']))
 
         with closing(sqlite3.connect(self.home / 'state.db')) as con, con:
             con.execute("INSERT INTO session_model_usage SELECT session_id, model, billing_provider, "

@@ -34,9 +34,9 @@ export function App() {
   return (
     <>
       <aside className="px-5 pt-3 text-xs text-[var(--ui-text-secondary)]">
-        Usage+ 미리보기 · 예시 데이터
+        Usage+ preview · Sample data
       </aside>
-      {PluginPage ? <PluginPage /> : <p role="alert">Usage+ 화면을 불러오지 못했습니다.</p>}
+      {PluginPage ? <PluginPage /> : <p role="alert">Could not load Usage+.</p>}
     </>
   );
 }

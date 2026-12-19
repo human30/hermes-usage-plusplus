@@ -9,7 +9,7 @@ import time
 from functools import partial
 from pathlib import Path
 
-PRICING_NOTICE = '가격표는 예약 작업이 설정된 환경에서 매일 갱신합니다. 단가 미확인 모델은 환산 합계에서 제외합니다.'
+PRICING_NOTICE = 'Scheduled installations refresh prices daily. Totals exclude models with unknown prices.'
 
 
 def _bind(home, *, credentials):
@@ -35,7 +35,7 @@ def summary(home, days):
         pricing['notice'] = PRICING_NOTICE
     except ImportError:
         lookup = reference_price
-        pricing = {'status':'unavailable', 'reason':'가격 자동 갱신 모듈이 없습니다.'}
+        pricing = {'status':'unavailable', 'reason':'The price update module is unavailable.'}
     result = build_summary(home, days, now=now, price_lookup=lookup, native_price_lookup=native_lookup)
     result['pricing'] = pricing
     from telemetry import read_timing
@@ -70,8 +70,8 @@ def summary(home, days):
             if timing:
                 row.update({k:timing[k] for k in ('avg_tps','avg_latency_s','timing_samples','timing_scope')})
     except Exception:
-        result['warnings'].append('토큰 속도 측정 기록을 읽을 수 없습니다.')
-    result['warnings'].append('속도는 설치 후 수집한 output tokens / 전체 API 요청 시간입니다. 첫 토큰 대기를 포함하며 순수 decode 속도가 아닙니다.')
+        result['warnings'].append('Could not load speed measurements.')
+    result['warnings'].append('Speed uses output tokens divided by total API time since installation, including the wait for the first token.')
     return result
 
 
@@ -133,11 +133,11 @@ if __name__=='__main__':
         with contextlib.redirect_stdout(sys.stderr):
             result=main()
     except Exception as exc:
-        result={'status':'error','fetched_at':time.time(),'error':'조회 실패 ('+type(exc).__name__+')', 'warnings':[]}
+        result={'status':'error','fetched_at':time.time(),'error':'Request failed ('+type(exc).__name__+')', 'warnings':[]}
     try:
         payload = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
     except (ValueError, TypeError, OverflowError):
-        payload = json.dumps({'status': 'error', 'error': '잘못된 조회 데이터입니다.'})
+        payload = json.dumps({'status': 'error', 'error': 'Invalid response data.'})
     stream.buffer.write(payload.encode('utf-8', errors='backslashreplace') + b'\n')
     stream.flush()
     # Account futures can outlive their provider timeout. A one-shot process owns them,

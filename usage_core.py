@@ -428,11 +428,12 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
         except sqlite3.Error:  # corrupt, locked, incompatible or over budget: skip this profile only
             unreadable += 1
     models = _merge_groups(groups, sessions)
-    warnings = ['선택 기간에 시작한 세션의 누적값입니다 (모든 로컬 프로필 통합 집계). Hermes 외부 사용은 제외됩니다.',
-                'API 환산액은 실제 청구액이 아닙니다. 캐시 필드가 없는 과거 기록은 0%로 단정하지 않습니다.']
+    warnings = ['Usage includes sessions started across local profiles during this period. Activity outside Hermes is excluded.',
+                'API value uses list prices. Missing historical cache data can appear as zero.']
     if unreadable:
-        warnings.append(f'로컬 프로필 {unreadable}개의 사용 기록을 읽지 못해 집계에서 제외했습니다. 표시 및 합계가 부분 집계입니다.')
-    warnings.append('API 환산액: 공식 가격표의 기본 구간 단가 기준. long-context·fast/batch 요율과 과거 가격 변경은 반영하지 않은 참고 추정액입니다.')
+        noun = 'profile' if unreadable == 1 else 'profiles'
+        warnings.append(f'Usage could not be read for {unreadable} local {noun}. Totals are partial.')
+    warnings.append('API value uses standard rates and excludes long-context, fast and batch rates and historical price changes.')
     lookup = price_lookup or reference_price
     for row in models:
         for key in (*COUNTERS, 'api_calls', 'main_calls', 'aux_calls'):
@@ -448,7 +449,7 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
         row['cache_hit_pct'] = row['cache_read_tokens'] / row['prompt_tokens'] * 100 if observed and row['prompt_tokens'] else None
         _price_group(row, parts, lookup, native_price_lookup)
     if any('search_grounding' in row['pricing_reference_adjustments'] for row in models):
-        warnings.append('Gemini Search API 환산액은 토큰 단가 기준이며 Google 검색 요금은 포함하지 않습니다.')
+        warnings.append('Gemini Search estimates use token rates and exclude Google Search fees.')
     # Totals cover every group; only the displayed rows are capped.
     totals: dict[str, Any] = {key: sum(m[key] for m in models) for key in ('api_calls', 'input_tokens', 'output_tokens', 'prompt_tokens', 'cache_read_tokens')}
     priced = [m['api_value_usd'] for m in models if m['api_value_usd'] is not None]
@@ -471,12 +472,12 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
                            reverse=True):
             if len(models) + len(rows) <= MAX_MODEL_ROWS:
                 models.extend(rows)
-        warnings.append(f"모델·제공자 조합 {totals['models']:,}개 중 {len(models):,}개를 모델 단위로 표시합니다. 합계는 전체 그룹 기준입니다.")
+        warnings.append(f"Showing {len(models):,} of {totals['models']:,} model and provider pairs. Totals cover all groups.")
     totals['displayed_models'] = len(models)
     result = dict(status='ok', fetched_at=now, period_days=days, period_basis='session_started_at',
                   models=models, totals=totals, warnings=warnings)
     if unreadable and not groups:
         # Do not replace a usable cached snapshot with a false zero.
-        result.update(status='error', error='읽을 수 있는 사용 기록이 없습니다. 잠시 후 다시 시도하세요.')
+        result.update(status='error', error='No readable usage records. Try again shortly.')
         del result['totals']
     return result

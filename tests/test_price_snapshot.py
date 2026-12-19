@@ -108,7 +108,7 @@ class PriceSnapshotTests(unittest.TestCase):
         self.assertEqual(result["pricing"]["notice"], worker.PRICING_NOTICE)
         self.assertNotIn(worker.PRICING_NOTICE, result["warnings"])
         self.assertEqual(result["warnings"][-1],
-                         '속도는 설치 후 수집한 output tokens / 전체 API 요청 시간입니다. 첫 토큰 대기를 포함하며 순수 decode 속도가 아닙니다.')
+                         'Speed uses output tokens divided by total API time since installation, including the wait for the first token.')
 
     def test_refresh_affects_new_snapshots_not_in_flight_requests(self):
         from decimal import Decimal

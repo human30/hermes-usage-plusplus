@@ -8,17 +8,18 @@ const base = path.resolve(__dirname, '..');
 const core = process.env.HERMES_CORE_DIR || base;
 const req = createRequire(path.join(core, 'package.json'));
 const React = req('react');
-const { createRoot } = req('react-dom/client');
-const { QueryClient, QueryClientProvider, useQuery } = req('@tanstack/react-query');
 const { JSDOM } = req('jsdom');
 const dom = new JSDOM('<!doctype html><html><body></body></html>');
 global.window = dom.window;
 global.document = dom.window.document;
 global.IS_REACT_ACT_ENVIRONMENT = true;
+// React DOM checks for input event support once, during import.
+const { createRoot } = req('react-dom/client');
+const { QueryClient, QueryClientProvider, useQuery } = req('@tanstack/react-query');
 const { act } = React;
-const pricing = () => ({ updated_at: 1700000000, price_count: 1006, stale: false, notice: '가격표는 매일 자동 갱신합니다.', sources: { river: { status: 'ok', count: 7, checked_at: 1700000000, stale: false }, openai: { status: 'error', count: 37, checked_at: 1699900000, stale: true, error: 'timeout' } } });
-const summary = (overrides = {}) => ({ status: 'ok', fetched_at: 1700000000, period_days: 30, period_basis: 'session_started_at', models: [{ model: '<img src=x onerror=alert(1)>', provider: 'fixture', billing_mode: 'subscription', api_calls: 3, main_calls: 2, aux_calls: 1, sessions: 1, input_tokens: 100, output_tokens: 20, cache_read_tokens: 40, cache_write_tokens: 10, prompt_tokens: 150, reasoning_tokens: 5, cache_hit_pct: null, cache_status: 'unreported', actual_cost_usd: 0, estimated_cost_usd: null, api_value_usd: null, pricing_source: null, pricing_version: null, pricing_basis: null, pricing_provider: null, pricing_model: null, model_variants: ['<img src=x onerror=alert(1)>'], avg_tps: 2, avg_latency_s: 10, timing_samples: 1 }], totals: { api_calls: 3, input_tokens: 100, output_tokens: 20, prompt_tokens: 150, cache_read_tokens: 40, api_value_usd: null, priced_models: 0, models: 1 }, pricing: pricing(), warnings: ['테스트 경고'], ...overrides });
-const accounts = () => ({ status: 'ok', fetched_at: 1700000000, accounts: [{ provider: 'unsupported-provider', status: 'unsupported', source: null, fetched_at: null, plan: null, windows: [], details: [], reason: '공급자 미지원' }, { provider: 'working-provider', status: 'ok', source: 'provider', fetched_at: 1700000000, plan: 'Pro', windows: [{ label: '5시간', used_percent: 25, remaining_percent: 75, reset_at: '2026-01-01T00:00:00Z', scope: 'account', detail: '공유 한도' }], details: ['제공자 크레딧 잔액: USD 12'], reason: null }], warnings: [] });
+const pricing = () => ({ updated_at: 1700000000, price_count: 1006, stale: false, notice: 'Prices update daily.', sources: { river: { status: 'ok', count: 7, checked_at: 1700000000, stale: false }, openai: { status: 'error', count: 37, checked_at: 1699900000, stale: true, error: 'timeout' } } });
+const summary = (overrides = {}) => ({ status: 'ok', fetched_at: 1700000000, period_days: 30, period_basis: 'session_started_at', models: [{ model: '<img src=x onerror=alert(1)>', provider: 'fixture', billing_mode: 'subscription', api_calls: 3, main_calls: 2, aux_calls: 1, sessions: 1, input_tokens: 100, output_tokens: 20, cache_read_tokens: 40, cache_write_tokens: 10, prompt_tokens: 150, reasoning_tokens: 5, cache_hit_pct: null, cache_status: 'unreported', actual_cost_usd: 0, estimated_cost_usd: null, api_value_usd: null, pricing_source: null, pricing_version: null, pricing_basis: null, pricing_provider: null, pricing_model: null, model_variants: ['<img src=x onerror=alert(1)>'], avg_tps: 2, avg_latency_s: 10, timing_samples: 1 }], totals: { api_calls: 3, input_tokens: 100, output_tokens: 20, prompt_tokens: 150, cache_read_tokens: 40, api_value_usd: null, priced_models: 0, models: 1 }, pricing: pricing(), warnings: ['Test warning'], ...overrides });
+const accounts = () => ({ status: 'ok', fetched_at: 1700000000, accounts: [{ provider: 'unsupported-provider', status: 'unsupported', source: null, fetched_at: null, plan: null, windows: [], details: [], reason: 'Provider unsupported' }, { provider: 'working-provider', status: 'ok', source: 'provider', fetched_at: 1700000000, plan: 'Pro', windows: [{ label: '5h', used_percent: 25, remaining_percent: 75, reset_at: null, scope: 'account', detail: 'Shared quota' }], details: ['Credits balance: USD 12'], reason: null }], warnings: [] });
 function atom(value) { const subs = new Set(); return { get: () => value, subscribe: cb => (subs.add(cb), () => subs.delete(cb)), set(v) { value = v; subs.forEach(cb => cb()); } }; }
 function loadDesktop(fetcher, clock = {}) {
   const contributions = [], options = [];
@@ -61,19 +62,19 @@ test('dashboard adds its own page and analytics section, polls safely, and rende
   try {
     assert.equal(calls.length, 2);
     assert.ok(calls.every(c => c.url.startsWith('/api/plugins/usage-plus/')));
-    assert.match(text(ui), /실제 청구.*\$0\.00/s); assert.match(text(ui), /API 환산.*미확인/s);
-    assert.doesNotMatch(text(ui), /공급자 미지원/); assert.match(text(ui), /working-provider/);
+    assert.match(text(ui), /Billed.*\$0\.00/s); assert.match(text(ui), /API.*Unknown/s);
+    assert.doesNotMatch(text(ui), /Provider unsupported/); assert.match(text(ui), /working-provider/);
     const unsupported = [...ui.container.querySelectorAll('article')].find(a => a.textContent.includes('unsupported-provider'));
     assert.equal(unsupported, undefined);
-    assert.match(text(ui), /캐시 쓰기/); assert.match(text(ui), /timing 표본 1/);
-    assert.match(text(ui), /가격 미확인 모델 1개: fixture\//);
-    assert.match(text(ui), /단가 기준 단가 미확인/);
-    assert.match(text(ui), /저장 가격 1,006개/);
+    assert.match(text(ui), /Write /); assert.match(text(ui), /1 sample/);
+    assert.match(text(ui), /Missing rates for fixture\//);
+    assert.match(text(ui), /Rate unknown/);
+    assert.match(text(ui), /1,006 rates/);
     assert.equal(ui.container.querySelector('img'), null);
     assert.deepEqual([...d.timers.values()].map(t => t.ms).sort((a,b) => a-b), [60000, 300000]);
-    await click(ui, '7일'); assert.ok(calls.some(c => c.url.endsWith('days=7')));
-    await click(ui, '90일'); assert.ok(calls.some(c => c.url.endsWith('days=90')));
-    const before = calls.length; await click(ui, '새로고침'); assert.equal(calls.length, before + 2);
+    await click(ui, '7D'); assert.ok(calls.some(c => c.url.endsWith('days=7')));
+    await click(ui, '90D'); assert.ok(calls.some(c => c.url.endsWith('days=90')));
+    const before = calls.length; await click(ui, 'Refresh'); assert.equal(calls.length, before + 2);
   } finally { await ui.close(); }
   assert.equal(d.timers.size, 0);
 });
@@ -88,27 +89,27 @@ test('pricing section states full coverage, merged variants and the tariff basis
     : accounts());
   const ui = await mount(d.Page);
   try {
-    assert.match(text(ui), /가격 표기 완료 · 이 화면의 모델 1개 모두 공식 단가가 있습니다\./);
-    assert.doesNotMatch(text(ui), /가격 미확인 모델/);
-    assert.match(text(ui), /단가 기준 제공자 공식 카탈로그 · river\/gemini-3\.8-flash/);
-    assert.match(text(ui), /변형 통합: gemini-3\.8-flash · gemini-3\.8-flash-high · gemini-3\.8-flash-low/);
-    assert.match(text(ui), /openai: 갱신 실패 — 마지막 정상 단가 유지/);
+    assert.match(text(ui), /All displayed models have published rates\./);
+    assert.doesNotMatch(text(ui), /Models missing rates/);
+    assert.match(text(ui), /Provider catalog · river\/gemini-3\.8-flash/);
+    assert.match(text(ui), /Variants · gemini-3\.8-flash · gemini-3\.8-flash-high · gemini-3\.8-flash-low/);
+    assert.match(text(ui), /openai · Refresh failed, using saved rates/);
   } finally { await ui.close(); }
 });
 
 test('dashboard retains global errors but hides failed account cards', async () => {
   let fail = false; const pending = deferred();
   const d = loadDashboard(async url => {
-    if (url.includes('/summary')) { if (fail) throw new Error('테스트 연결 오류'); return pending.promise; }
-    const a = accounts(); a.accounts[0].status = 'error'; a.accounts[0].reason = '개별 조회 실패'; return a;
+    if (url.includes('/summary')) { if (fail) throw new Error('Test connection error'); return pending.promise; }
+    const a = accounts(); a.accounts[0].status = 'error'; a.accounts[0].reason = 'Individual request failed'; return a;
   });
   const ui = await mount(d.Page);
   try {
-    assert.match(text(ui), /불러오는 중/); assert.doesNotMatch(text(ui), /개별 조회 실패/); assert.match(text(ui), /working-provider/);
+    assert.match(text(ui), /Loading/); assert.doesNotMatch(text(ui), /Individual request failed/); assert.match(text(ui), /working-provider/);
     await act(async () => { pending.resolve({ ...summary(), status: 'stale' }); }); await flush();
-    assert.match(text(ui), /오래된 데이터/);
-    fail = true; await click(ui, '새로고침');
-    assert.match(text(ui), /테스트 연결 오류/); assert.match(text(ui), /마지막 데이터/); assert.match(text(ui), /API 호출 3/);
+    assert.match(text(ui), /Out of date/);
+    fail = true; await click(ui, 'Refresh');
+    assert.match(text(ui), /Test connection error/); assert.match(text(ui), /Showing the last available data/); assert.match(text(ui), /Calls 3/);
   } finally { await ui.close(); }
 });
 
@@ -123,7 +124,7 @@ test('dashboard ignores late filter results, aborts on cleanup and prevents poll
   try {
     const tick = [...d.timers.values()].find(t => t.ms === 60000);
     await act(async () => { tick.fn(); tick.fn(); }); assert.equal(pending.length, 1);
-    await click(ui, '7일'); assert.equal(pending.length, 2); assert.equal(pending[0].options.signal.aborted, true);
+    await click(ui, '7D'); assert.equal(pending.length, 2); assert.equal(pending[0].options.signal.aborted, true);
     await act(async () => pending[1].resolve({ ...summary(), models: [{ ...summary().models[0], model: 'NEW-7-DAY' }] })); await flush();
     await act(async () => pending[0].resolve({ ...summary(), models: [{ ...summary().models[0], model: 'OLD-30-DAY' }] })); await flush();
     assert.match(text(ui), /NEW-7-DAY/); assert.doesNotMatch(text(ui), /OLD-30-DAY/);
@@ -139,8 +140,8 @@ test('desktop filters, refresh and profile/connection changes discard late respo
   });
   const ui = await mount(d.Page, true);
   try {
-    assert.match(text(ui), /불러오는 중/);
-    await click(ui, '7일'); assert.equal(pending.length, 2);
+    assert.match(text(ui), /Loading/);
+    await click(ui, '7D'); assert.equal(pending.length, 2);
     await act(async () => pending[1].resolve({ ...summary(), models: [{ ...summary().models[0], model: 'SEVEN' }] })); await flush();
     assert.match(text(ui), /SEVEN/);
     await act(async () => { d.host.state.profile.set('second-profile'); }); await flush();
@@ -152,11 +153,11 @@ test('desktop filters, refresh and profile/connection changes discard late respo
     assert.doesNotMatch(text(ui), /SECOND-PROFILE/); assert.equal(pending.length, 4);
     await act(async () => pending[3].resolve({ ...summary(), models: [{ ...summary().models[0], model: 'NEW-CONNECTION' }] })); await flush();
     assert.match(text(ui), /NEW-CONNECTION/);
-    await click(ui, '새로고침'); assert.equal(pending.length, 5);
-    const count = calls.length; await click(ui, '새로고침'); assert.equal(calls.length, count);
-    await act(async () => pending[4].reject(new Error('데스크톱 조회 실패'))); await flush();
-    assert.match(text(ui), /데스크톱 조회 실패/); assert.match(text(ui), /NEW-CONNECTION/);
-    await click(ui, '90일'); assert.ok(calls.includes('/summary?days=90')); assert.doesNotMatch(text(ui), /NEW-CONNECTION/);
+    await click(ui, 'Refresh'); assert.equal(pending.length, 5);
+    const count = calls.length; await click(ui, 'Refresh'); assert.equal(calls.length, count);
+    await act(async () => pending[4].reject(new Error('Desktop request failed'))); await flush();
+    assert.match(text(ui), /Desktop request failed/); assert.match(text(ui), /NEW-CONNECTION/);
+    await click(ui, '90D'); assert.ok(calls.includes('/summary?days=90')); assert.doesNotMatch(text(ui), /NEW-CONNECTION/);
   } finally { await ui.close(); }
 });
 
@@ -169,14 +170,14 @@ test('both surfaces preserve known zero versus unknown money and label partial A
     const ui = await mount(d.Page, surface === 'desktop');
     try {
       const cells = [...ui.container.querySelectorAll('td')].map(c => c.textContent);
-      const moneyCell = cells.find(c => c.includes('실제 청구'));
-      assert.match(moneyCell, /^실제 청구 미확인API 환산 \$0\.00추정 비용 \(실제 청구 아님\) \$0\.00단가 기준 단가 미확인$/);
-      assert.match(moneyCell, /단가 기준/, 'every row states which catalog priced it');
-      assert.match(text(ui), /API 환산 부분 합계/); assert.match(text(ui), /가격 적용 1 \/ 2/);
-      assert.match(text(ui), /적중률 0%/); assert.match(text(ui), /잔여 미확인/);
+      const moneyCell = cells.find(c => c.includes('Billed'));
+      assert.match(moneyCell, /^Billed UnknownAPI \$0\.00Estimate \$0\.00Rate unknown$/);
+      assert.match(moneyCell, /Rate unknown/, 'every row states which catalog priced it');
+      assert.match(text(ui), /API value · partial/); assert.match(text(ui), /Priced 1 \/ 2/);
+      assert.match(text(ui), /Hit rate 0%/); assert.match(text(ui), /Remaining Unknown/);
       assert.doesNotMatch(text(ui), /fixture-snapshot|test-v1/);
-      const speedCell = cells.find(c => c.includes('속도 측정 없음'));
-      assert.equal(speedCell, '속도 측정 없음', 'unmeasured speed is not presented as a number');
+      const speedCell = cells.find(c => c.includes('No data'));
+      assert.equal(speedCell, 'No data', 'unmeasured speed is not presented as a number');
     } finally { await ui.close(); }
   }
 });
@@ -187,14 +188,14 @@ test('both surfaces label a speed borrowed from another route of the same model'
     const d = surface === 'desktop' ? loadDesktop(async p => p.includes('/summary') ? s : accounts()) : loadDashboard(async p => p.includes('/summary') ? s : accounts());
     const ui = await mount(d.Page, surface === 'desktop');
     try {
-      assert.match(text(ui), /평균 2 tokens\/s/);
-      assert.match(text(ui), /참고값: 같은 모델의 다른 경로 측정/);
+      assert.match(text(ui), /2 tok\/s/);
+      assert.match(text(ui), /Reference · other route/);
     } finally { await ui.close(); }
   }
   for (const surface of ['desktop', 'dashboard']) {
     const d = surface === 'desktop' ? loadDesktop(async p => p.includes('/summary') ? summary() : accounts()) : loadDashboard(async p => p.includes('/summary') ? summary() : accounts());
     const ui = await mount(d.Page, surface === 'desktop');
-    try { assert.doesNotMatch(text(ui), /참고값/, 'a direct measurement carries no reference label'); }
+    try { assert.doesNotMatch(text(ui), /Reference ·/, 'a direct measurement carries no reference label'); }
     finally { await ui.close(); }
   }
 });
@@ -202,27 +203,27 @@ test('both surfaces label a speed borrowed from another route of the same model'
 test('both surfaces show daily official price freshness and source failures', async () => {
   for (const surface of ['desktop', 'dashboard']) {
     const s = summary();
-    s.pricing = { price_count: 10, stale: true, notice: '가격표는 매일 자동 갱신합니다. 단가 미확인 모델은 환산 합계에서 제외합니다.',
+    s.pricing = { price_count: 10, stale: true, notice: 'Prices update daily. Totals exclude models with unknown prices.',
       sources: { official: { status: 'error', checked_at: 1700000000, count: 10, stale: true } } };
     const fetcher = async p => p.includes('/summary') ? s : accounts();
     const d = surface === 'desktop' ? loadDesktop(fetcher) : loadDashboard(fetcher);
     const ui = await mount(d.Page, surface === 'desktop');
     try {
-      assert.match(text(ui), /공식 가격 자동 갱신/);
-      assert.match(text(ui), /마지막 정상 단가 유지/);
+      assert.match(text(ui), /Pricing/);
+      assert.match(text(ui), /using saved rates/);
       assert.match(text(ui), /official/);
-      assert.match(text(ui), /가격 오래됨/);
-      assert.match(text(ui), /가격표는 매일 자동 갱신합니다/);
+      assert.match(text(ui), /Out of date/);
+      assert.match(text(ui), /Prices update daily/);
       const body = text(ui);
-      assert.ok(body.indexOf('모델별 사용량') < body.indexOf('공식 가격 자동 갱신'),
+      assert.ok(body.indexOf('Model usage') < body.indexOf('Pricing'),
         'price refresh notice must follow the model table');
-      assert.ok(body.indexOf('공식 가격 자동 갱신') > body.indexOf('가격 적용'),
+      assert.ok(body.indexOf('Pricing') > body.indexOf('Priced'),
         'price refresh notice must not precede the summary metrics');
       const sections = [...ui.container.querySelectorAll('.usage-plus-section')];
-      assert.equal(sections[sections.length - 2].getAttribute('aria-label'), '공식 가격 자동 갱신');
-      assert.equal(sections[sections.length - 1].getAttribute('aria-label'), '안내 및 참고사항',
+      assert.equal(sections[sections.length - 2].getAttribute('aria-label'), 'Pricing');
+      assert.equal(sections[sections.length - 1].getAttribute('aria-label'), 'Usage notes',
         'caveats and reading notes live in the last section');
-      assert.doesNotMatch(body, /가격표는 매일 자동 갱신[\s\S]*가격표는 매일 자동 갱신/);
+      assert.doesNotMatch(body, /Prices update daily[\s\S]*Prices update daily/);
     } finally { await ui.close(); }
   }
 });
@@ -235,9 +236,9 @@ test('both surfaces omit unavailable accounts and the empty account section', as
     const d = surface === 'desktop' ? loadDesktop(fetcher) : loadDashboard(fetcher);
     const ui = await mount(d.Page, surface === 'desktop');
     try {
-      assert.equal(Boolean(ui.container.querySelector('[aria-label="계정 한도"]')), false);
-      assert.doesNotMatch(text(ui), /hidden-|표시할 계정 정보가 없습니다/);
-      assert.match(text(ui), /모델별 사용량/);
+      assert.equal(Boolean(ui.container.querySelector('[aria-label="Quotas"]')), false);
+      assert.doesNotMatch(text(ui), /hidden-|No account data/);
+      assert.match(text(ui), /Model usage/);
     } finally { await ui.close(); }
   }
 });
@@ -255,8 +256,8 @@ test('both surfaces remove the entire price-source column but preserve amounts',
     try {
       assert.equal(ui.container.querySelectorAll('thead th').length, 6);
       assert.equal(ui.container.querySelectorAll('tbody a').length, 0);
-      assert.doesNotMatch(text(ui), /가격 출처|원제공자 가격|가격 버전|https:|snapshot-version|long pricing conditions/);
-      assert.match(text(ui), /API 환산 \$12\.34/);
+      assert.doesNotMatch(text(ui), /Price source|Provider price|Price version|https:|snapshot-version|long pricing conditions/);
+      assert.match(text(ui), /API \$12\.34/);
     } finally { await ui.close(); }
   }
 });
@@ -287,8 +288,10 @@ test('both surfaces provide scoped responsive hierarchy without hiding financial
       assert.doesNotMatch(css, /animation|transition|gradient|backdrop-filter|@import|url\(/);
       assert.doesNotMatch(css, /#[0-9a-f]{3,8}\b/i, 'fallback colors follow the host or browser system theme');
       assert.ok(page.querySelector('header.usage-plus-header h1'));
-      assert.equal(page.querySelectorAll('.usage-plus-metric > strong').length, 2);
-      assert.equal(page.querySelector('[aria-pressed="true"]').textContent, '30일');
+      assert.deepEqual([...page.querySelectorAll('.usage-plus-metric > strong')].map(el => el.textContent), ['3', '100', '20', 'Unknown']);
+      assert.equal(page.lang, 'en');
+      assert.doesNotMatch(page.innerHTML, /[가-힣]/);
+      assert.equal(page.querySelector('[aria-pressed="true"]').textContent, '30D');
       const scroll = page.querySelector('.usage-plus-table-scroll');
       assert.equal(scroll.tabIndex, 0);
       assert.equal(scroll.getAttribute('role'), 'region');
@@ -297,9 +300,12 @@ test('both surfaces provide scoped responsive hierarchy without hiding financial
       assert.equal(scroll.querySelectorAll('th[scope="col"]').length, 6);
       assert.equal(scroll.querySelectorAll('th[scope="row"]').length, 1);
       assert.equal(page.querySelectorAll('[style]').length, 0, 'presentation uses shared CSS');
-      const visibleText = [...page.querySelectorAll('p, caption, [role="status"], [role="alert"]')]
+      const visibleText = [...page.querySelectorAll('summary, p, caption, [role="status"], [role="alert"]')]
         .filter(el => !el.closest('details:not([open])')).map(el => el.textContent).join('\n');
-      for (const warning of ['정확한 일별 지출이 아닙니다', '실제 청구액이 아닙니다', '미확인 모델 비용은 합산하지 않습니다', '0% 적중의 증거가 아닙니다', '실제 청구 합계나 API 환산액이 아닙니다', '갱신 실패', '가격 오래됨', '오래된 데이터', '테스트 경고']) assert.ok(visibleText.includes(warning), warning);
+      for (const warning of ['Session totals', 'Actual charges', 'unpriced models', 'Older cache', 'balances', 'Refresh failed', 'Out of date', 'Test warning'])
+        assert.ok(visibleText.includes(warning), warning);
+      assert.equal(ui.container.querySelector('.usage-plus-notes details').open, false);
+      assert.match(css, /container: up-view \/ inline-size/);
     } finally { await ui.close(); }
   }
 });
@@ -316,14 +322,14 @@ test('both surfaces cache numeric formatters while preserving locale and unknown
     for (let repeat = 0; repeat < 3; repeat++) {
       for (const value of [null, undefined, NaN, Infinity, -Infinity, '12', 0, -0, 1234567.891, -0.000123, 12.3456789]) {
         const known = typeof value === 'number' && Number.isFinite(value);
-        assert.equal(context.format.number(value), known ? value.toLocaleString('ko-KR', { maximumFractionDigits: 2 }) : '미확인');
-        assert.equal(context.format.money(value), known ? `$${value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 })}` : '미확인');
+        assert.equal(context.format.number(value), known ? value.toLocaleString('en-US', { maximumFractionDigits: 2 }) : 'Unknown');
+        assert.equal(context.format.money(value), known ? `$${value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 })}` : 'Unknown');
       }
     }
     assert.equal(constructions, 2, 'formatting cells never constructs more formatters');
     for (const value of [null, undefined, '', 'invalid', NaN, 0, 1700000000, '2026-01-01T00:00:00Z', '1700000000']) {
       const d = new Date(typeof value === 'number' ? value * 1000 : value);
-      assert.equal(context.format.date(value), value == null || Number.isNaN(d.getTime()) ? '미확인' : d.toLocaleString('ko-KR'));
+      assert.equal(context.format.date(value), value == null || Number.isNaN(d.getTime()) ? 'Unknown' : d.toLocaleString('en-US'));
     }
   }
 });
@@ -345,7 +351,7 @@ test('both surfaces isolate render failures in a React error boundary', async ()
     const d = surface === 'desktop' ? loadDesktop(fetcher) : loadDashboard(fetcher);
     const errors = []; const previous = console.error; console.error = (...args) => errors.push(args);
     let ui;
-    try { ui = await mount(d.Page, surface === 'desktop'); assert.match(text(ui), /다른 화면에는 영향을 주지 않습니다/); assert.ok(button(ui, '화면 다시 시도')); assert.ok(errors.length); }
+    try { ui = await mount(d.Page, surface === 'desktop'); assert.match(text(ui), /Usage\+ could not display this page/); assert.ok(button(ui, 'Try again')); assert.ok(errors.length); }
     finally { console.error = previous; if (ui) await ui.close(); }
   }
 });
@@ -370,10 +376,10 @@ test('both surfaces list every billing mode of one provider+model on a single ro
       assert.equal(rows.length, 2);
       const merged = rows[0].querySelector('th[scope="row"]').textContent;
       assert.match(merged, /antigravity-oauth · chat_completions · subscription_included/);
-      assert.match(merged, /변형 통합: gemini-3\.8-flash · gemini-3\.8-flash-high/);
+      assert.match(merged, /Variants · gemini-3\.8-flash · gemini-3\.8-flash-high/);
       const single = rows[1].querySelector('th[scope="row"]').textContent;
       assert.match(single, /^single-mode-model.*p · subscription/);
-      assert.doesNotMatch(single, /변형 통합/);
+      assert.doesNotMatch(single, /Variants/);
     } finally { await ui.close(); }
   }
 });
@@ -387,15 +393,15 @@ test('desktop registers a standalone page and renders the real schema without un
   const ui = await mount(d.Page, true);
   try {
     assert.ok(calls.includes('/summary?days=30')); assert.ok(calls.includes('/accounts'));
-    assert.match(text(ui), /실제 청구.*\$0\.00/s);
-    assert.match(text(ui), /API 환산.*미확인/s);
-    assert.match(text(ui), /가격 적용.*0\s*\/\s*1/s);
-    assert.match(text(ui), /시작한 세션/); assert.match(text(ui), /정확한 일별 지출이 아/);
-    assert.match(text(ui), /first-token latency/); assert.match(text(ui), /새로 수집/);
-    assert.match(text(ui), /미보고/); assert.doesNotMatch(text(ui), /공급자 미지원/);
+    assert.match(text(ui), /Billed.*\$0\.00/s);
+    assert.match(text(ui), /API.*Unknown/s);
+    assert.match(text(ui), /Priced.*0\s*\/\s*1/s);
+    assert.match(text(ui), /sessions started/); assert.match(text(ui), /span multiple days/);
+    assert.match(text(ui), /wait for the first token/); assert.match(text(ui), /recorded after installation/);
+    assert.match(text(ui), /Unreported/); assert.doesNotMatch(text(ui), /Provider unsupported/);
     assert.match(text(ui), /working-provider/); assert.match(text(ui), /75%/);
     assert.match(text(ui), /<img src=x/); assert.equal(ui.container.querySelector('img'), null);
-    assert.match(text(ui), /캐시 쓰기/); assert.match(text(ui), /reasoning/);
+    assert.match(text(ui), /Write /); assert.match(text(ui), /Reasoning/);
     assert.ok(d.options.some(o => o.refetchInterval >= 60000 && o.queryKey.includes('summary')));
     assert.ok(d.options.some(o => o.refetchInterval >= 300000 && o.queryKey.includes('accounts')));
     assert.ok(d.options.every(o => o.queryKey.includes('fixture-profile') && o.queryKey.includes('open')));
@@ -421,17 +427,17 @@ test('one model expands to independent provider prices and speeds without double
       const rows = () => [...ui.container.querySelectorAll('tbody tr')];
       assert.equal(rows().length, 1);
       const top = rows()[0];
-      assert.match(top.textContent, /API 호출 6.*세션 3.*입력 225.*출력 40.*적중률 25%/);
-      assert.match(top.textContent, /실제 청구 \$0\.50API 환산 \$3\.50.*미확인/);
-      assert.doesNotMatch(top.textContent, /tokens\/s/);
-      assert.match(text(ui), /가격 적용 1 \/ 1 모델/);
+      assert.match(top.textContent, /Calls 6.*Sessions 3.*In 225.*Out 40.*Hit rate 25%/);
+      assert.match(top.textContent, /Billed \$0\.50API \$3\.50.*Unknown/);
+      assert.doesNotMatch(top.textContent, /tok\/s/);
+      assert.match(text(ui), /Priced 1 \/ 1 model/);
       assert.equal(top.querySelector('button').getAttribute('aria-expanded'), 'false');
-      await click(ui, '제공자 2곳 펼치기');
+      await click(ui, 'Show 2 providers');
       assert.equal(top.querySelector('button').getAttribute('aria-expanded'), 'true');
       assert.equal(rows().length, 3);
-      assert.match(rows()[1].textContent, /google.*\$1\.25.*80 tokens\/s/);
-      assert.match(rows()[2].textContent, /openrouter.*\$2\.25.*20 tokens\/s/);
-      await click(ui, '제공자 2곳 접기');
+      assert.match(rows()[1].textContent, /google.*\$1\.25.*80 tok\/s/);
+      assert.match(rows()[2].textContent, /openrouter.*\$2\.25.*20 tok\/s/);
+      await click(ui, 'Hide 2 providers');
       assert.equal(rows().length, 1);
     } finally { await ui.close(); }
   }
@@ -447,10 +453,10 @@ test('partial values, ambiguous timing and missing distinct sessions stay explic
     const ui = await mount(d.Page, surface === 'desktop');
     try {
       const top = ui.container.querySelector('tbody tr');
-      assert.match(top.textContent, /세션은 제공자별로 표시/);
-      assert.match(top.textContent, /실제 청구 미확인API 환산 부분 합계 \$0\.00/);
-      await click(ui, '제공자 2곳 펼치기');
-      assert.match(text(ui), /참고값 · 여러 경로가 섞인 측정/);
+      assert.match(top.textContent, /Sessions by provider/);
+      assert.match(top.textContent, /Billed UnknownPartial API \$0\.00/);
+      await click(ui, 'Show 2 providers');
+      assert.match(text(ui), /Reference · mixed routes/);
     } finally { await ui.close(); }
   }
 });
@@ -461,7 +467,7 @@ test('manual refresh bypasses both worker caches and application errors retain o
     let fail = false;
     const fetcher = async path => {
       calls.push(path);
-      if (fail) return { status: 'error', error: '잠시 후 다시 조회' };
+      if (fail) return { status: 'error', error: 'Try again later' };
       return path.includes('/summary') ? summary() : accounts();
     };
     const d = desktop ? loadDesktop(fetcher) : loadDashboard(fetcher);
@@ -469,16 +475,16 @@ test('manual refresh bypasses both worker caches and application errors retain o
     try {
       assert.ok(calls.every(path => !path.includes('refresh=')));
       fail = true;
-      await click(ui, '새로고침');
+      await click(ui, 'Refresh');
       assert.ok(calls.some(path => path.endsWith('/summary?days=30&refresh=true')));
       assert.ok(calls.some(path => path.endsWith('/accounts?refresh=true')));
-      assert.match(text(ui), /잠시 후 다시 조회/);
-      assert.match(text(ui), /마지막 데이터 표시/);
+      assert.match(text(ui), /Try again later/);
+      assert.match(text(ui), /Showing the last available data/);
       assert.match(text(ui), /working-provider/);
-      assert.match(text(ui), /API 호출 3/);
-      await click(ui, '7일');
-      assert.doesNotMatch(text(ui), /API 호출 3|표시할 모델이 없습니다/);
-      assert.doesNotMatch(ui.container.querySelector('[role="alert"]').textContent, /마지막 데이터 표시/);
+      assert.match(text(ui), /Calls 3/);
+      await click(ui, '7D');
+      assert.doesNotMatch(text(ui), /Calls 3|No models used/);
+      assert.doesNotMatch(ui.container.querySelector('[role="alert"]').textContent, /Showing the last available data/);
     } finally { await ui.close(); }
   }
 });
@@ -491,9 +497,9 @@ test('partial pricing within a provider remains partial on both surfaces', async
     const d = desktop ? loadDesktop(fetcher) : loadDashboard(fetcher);
     const ui = await mount(d.Page, desktop);
     try {
-      assert.match(text(ui), /가격 미확인 모델 1개/);
-      assert.match(text(ui), /API 환산 부분 합계 \$1\.00/);
-      assert.match(text(ui), /변형별 단가 합산/);
+      assert.match(text(ui), /Models missing rates · 1/);
+      assert.match(text(ui), /Partial API \$1\.00/);
+      assert.match(text(ui), /Variant rates/);
     } finally { await ui.close(); }
   }
 });
@@ -507,12 +513,12 @@ test('dashboard releases a stalled refresh even if the host ignores AbortSignal'
   try {
     assert.equal(timers[0].ms, 45000);
     await act(async () => timers[0].fn());
-    assert.match(text(ui), /시간이 초과/);
-    assert.equal(button(ui, '새로고침').disabled, false);
+    assert.match(text(ui), /timed out/);
+    assert.equal(button(ui, 'Refresh').disabled, false);
     hung = false;
-    await click(ui, '새로고침');
-    assert.match(text(ui), /API 호출 3/);
-    assert.doesNotMatch(text(ui), /조회 오류/);
+    await click(ui, 'Refresh');
+    assert.match(text(ui), /Calls 3/);
+    assert.doesNotMatch(text(ui), /Request failed/);
   } finally { await ui.close(); }
 });
 
@@ -521,8 +527,8 @@ test('Google Antigravity quota renders without prior model use on both surfaces'
   data.accounts = [{
     provider: 'antigravity-oauth', status: 'ok', source: 'Google Antigravity CLI',
     windows: [
-      { label: 'Gemini 5시간 한도 (현재 계정)', scope: 'account', used_percent: 100, remaining_percent: 0 },
-      { label: 'Gemini 주간 한도 (현재 계정)', scope: 'account', used_percent: 35, remaining_percent: 65 }
+      { label: 'Gemini 5h', scope: 'account', used_percent: 100, remaining_percent: 0 },
+      { label: 'Gemini weekly', scope: 'account', used_percent: 35, remaining_percent: 65 }
     ]
   }];
   for (const desktop of [true, false]) {
@@ -534,9 +540,9 @@ test('Google Antigravity quota renders without prior model use on both surfaces'
       assert.equal(card.querySelector('h3').textContent, 'Google Antigravity');
       const windows = card.querySelectorAll('.usage-plus-window');
       assert.equal(windows.length, 2);
-      assert.match(windows[0].textContent, /Gemini 5시간.*잔여 0%/);
-      assert.match(windows[1].textContent, /Gemini 주간.*잔여 65%/);
-      assert.match(windows[1].textContent, /초기화: 미확인/);
+      assert.match(windows[0].textContent, /Gemini 5h.*Remaining 0%/);
+      assert.match(windows[1].textContent, /Gemini weekly.*Remaining 65%/);
+      assert.match(windows[1].textContent, /Resets Unknown/);
     } finally { await ui.close(); }
   }
 });
@@ -586,26 +592,26 @@ test('compact quota list keeps every window, credit and exact reset accessible o
       const rows = panel.querySelectorAll('.usage-plus-window');
       assert.equal(rows.length, 8);
       assert.equal(rows[0].querySelector('progress').value, 78, 'meter shows remaining, not usage');
-      assert.equal(rows[0].querySelector('time').textContent, '2일 3시간 4분');
+      assert.equal(rows[0].querySelector('time').textContent, '2d 3h 4m');
       assert.equal(rows[0].querySelector('time').dateTime, '2030-03-03T03:04:00.000Z');
-      assert.match(rows[1].textContent, /Sonnet 주간.*잔여 0%.*미확인/);
+      assert.match(rows[1].textContent, /Sonnet weekly.*Remaining 0%.*Unknown/);
       assert.equal(rows[1].querySelector('progress').value, 0);
-      assert.match(rows[2].textContent, /New quota.*잔여 미확인/);
+      assert.match(rows[2].textContent, /New quota.*Remaining Unknown/);
       assert.equal(rows[2].querySelector('progress, time'), null);
-      assert.match(rows[3].textContent, /구독 크레딧.*\$1,000\.00.*20분/);
-      assert.match(rows[4].textContent, /충전 크레딧.*\$0\.00/);
-      assert.match(rows[5].textContent, /사용 가능 합계.*\$1,000\.00/);
-      assert.match(rows[6].textContent, /API 키.*7\.5%.*미확인/);
-      assert.match(rows[7].textContent, /무제한/);
-      assert.doesNotMatch(panel.textContent, /test-source|billing note|모델 범위|사용 22%/);
-      await click(ui, '상세 정보');
-      assert.equal(button(ui, '상세 정보').getAttribute('aria-expanded'), 'true');
+      assert.match(rows[3].textContent, /Subscription credits.*\$1,000\.00.*20m/);
+      assert.match(rows[4].textContent, /Top-up credits.*\$0\.00/);
+      assert.match(rows[5].textContent, /Total usable.*\$1,000\.00/);
+      assert.match(rows[6].textContent, /API key.*7\.5%.*Unknown/);
+      assert.match(rows[7].textContent, /Unlimited/);
+      assert.doesNotMatch(panel.textContent, /test-source|billing note|Per model|22% used/);
+      await click(ui, 'Details');
+      assert.equal(button(ui, 'Details').getAttribute('aria-expanded'), 'true');
       assert.match(panel.textContent, /test-source/);
-      assert.match(rows[0].textContent, /사용 22%.*초기화 .*2030/);
-      assert.match(rows[1].textContent, /모델 범위/);
+      assert.match(rows[0].textContent, /22% used.*Resets .*2030/);
+      assert.match(rows[1].textContent, /Per model/);
       assert.match(panel.textContent, /billing note/);
       assert.equal(panel.querySelector('script'), null);
-      await click(ui, '상세 정보');
+      await click(ui, 'Details');
       assert.doesNotMatch(panel.textContent, /test-source/);
     } finally { await ui.close(); }
     assert.equal(pending.size, 0);
@@ -628,15 +634,15 @@ test('one local countdown refreshes just accounts once on rollover and cleans up
     const loader = desktop ? loadDesktop(fetcher, clock) : loadDashboard(fetcher, undefined, clock);
     const ui = await mount(loader.Page, desktop);
     try {
-      const times = () => [...ui.container.querySelectorAll('time')].map(t => t.textContent);
+      const times = () => [...ui.container.querySelectorAll('.usage-plus-quotas time')].map(t => t.textContent);
       assert.equal(times().length, 2);
       await advance(3000);
-      assert.deepEqual(times(), ['59초', '59초']);
+      assert.deepEqual(times(), ['59s', '59s']);
       await advance(58000);
-      assert.deepEqual(times(), ['1초', '1초']);
+      assert.deepEqual(times(), ['1s', '1s']);
       assert.equal(calls.length, 2);
       await advance(1000);
-      assert.deepEqual(times(), ['갱신 대기', '갱신 대기']);
+      assert.deepEqual(times(), ['Updating', 'Updating']);
       assert.equal(calls.length, 3);
       assert.match(calls[2], /\/accounts\?refresh=true$/);
       assert.equal(pending.size, 0, 'a late provider timestamp must not cause a refresh loop');
@@ -661,15 +667,83 @@ test('extra allowances stay visible and free-form account notes are never treate
     try {
       const rows = ui.container.querySelectorAll('.usage-plus-window');
       assert.equal(rows.length, 5);
-      assert.match(rows[0].textContent, /추가 사용.*잔여 12\.5 USD/);
-      assert.match(rows[1].textContent, /추가 초기화.*잔여 1회/);
-      assert.match(rows[2].textContent, /잔여 0%/);
-      assert.match(rows[3].textContent, /주간.*잔여 75%/);
-      assert.match(rows[4].textContent, /월간.*잔여 80%/);
-      assert.equal(ui.container.querySelectorAll('time').length, 0);
+      assert.match(rows[0].textContent, /Extra usage.*Remaining 12\.5 USD/);
+      assert.match(rows[1].textContent, /Banked resets.*Remaining 1/);
+      assert.match(rows[2].textContent, /Remaining 0%/);
+      assert.match(rows[3].textContent, /Weekly.*Remaining 75%/);
+      assert.match(rows[4].textContent, /Monthly.*Remaining 80%/);
+      assert.equal(ui.container.querySelectorAll('.usage-plus-quotas time').length, 0);
       assert.doesNotMatch(text(ui), /unrelated/);
-      await click(ui, '상세 정보');
+      await click(ui, 'Details');
       assert.match(text(ui), /unrelated: \$250.00/);
+    } finally { await ui.close(); }
+  }
+});
+
+test('opening a cached quota after a reset refreshes it once without reloading usage', async () => {
+  for (const desktop of [true, false]) {
+    const { clock, pending } = quotaClock();
+    const cached = accounts();
+    cached.fetched_at = clock.Date.now() / 1000 - 120;
+    cached.accounts[1].windows[0].reset_at = cached.fetched_at + 60;
+    const calls = [];
+    const fetcher = async path => {
+      calls.push(path);
+      return path.includes('/summary') ? summary() : cached;
+    };
+    const loader = desktop ? loadDesktop(fetcher, clock) : loadDashboard(fetcher, undefined, clock);
+    const ui = await mount(loader.Page, desktop);
+    try {
+      await flush();
+      assert.equal(calls.filter(p => p.includes('/summary')).length, 1);
+      assert.equal(calls.filter(p => p.endsWith('/accounts?refresh=true')).length, 1);
+      assert.equal(pending.size, 0);
+      await click(ui, 'Details');
+      assert.equal(calls.length, 3);
+    } finally { await ui.close(); }
+  }
+});
+
+test('model details, search and the compact English summary use existing data on both surfaces', async () => {
+  for (const desktop of [true, false]) {
+    const data = summary();
+    const row = data.models[0];
+    data.models = Array.from({ length: 7 }, (_, i) => ({
+      ...row, model: 'Example-' + i, provider: i === 0 ? 'openai-codex' : 'other',
+      model_variants: i === 6 ? ['Example-6', 'Alt Variant'] : []
+    }));
+    const calls = [];
+    const fetcher = async path => {
+      calls.push(path);
+      return path.includes('/summary') ? data : accounts();
+    };
+    const loader = desktop ? loadDesktop(fetcher) : loadDashboard(fetcher);
+    const ui = await mount(loader.Page, desktop);
+    try {
+      const panel = ui.container.querySelector('[aria-label="Model usage"]');
+      const search = panel.querySelector('input[type="search"]');
+      const filter = async value => act(async () => {
+        Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(search, value);
+        search.dispatchEvent(new window.Event('input', { bubbles: true }));
+      });
+      const toggle = button(ui, 'More metrics');
+      const table = panel.querySelector('.usage-plus-table-scroll');
+      assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+      await click(ui, 'More metrics');
+      assert.ok(table.hasAttribute('data-detailed'));
+      assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+      await filter('CODEX');
+      assert.equal(panel.querySelectorAll('tbody tr').length, 1);
+      assert.match(panel.querySelector('tbody').textContent, /Example-0/);
+      await filter('alt variant');
+      assert.match(panel.querySelector('tbody').textContent, /Example-6/);
+      await filter('missing');
+      assert.match(panel.textContent, /No matching models/);
+      await filter('');
+      assert.equal(panel.querySelectorAll('tbody tr').length, 7);
+      await click(ui, 'More metrics');
+      assert.equal(table.hasAttribute('data-detailed'), false);
+      assert.equal(calls.length, 2);
     } finally { await ui.close(); }
   }
 });

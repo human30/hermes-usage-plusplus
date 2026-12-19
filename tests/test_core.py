@@ -416,9 +416,9 @@ class ProfileAggregationTests(unittest.TestCase):
             self.assertEqual(result['status'], 'ok')
             row, = result['models']
             self.assertEqual((row['provider'], row['api_calls'], row['sessions']), ('nous', 3, 2))
-            unread = [w for w in result['warnings'] if '읽지 못해' in w]
+            unread = [w for w in result['warnings'] if 'could not be read' in w]
             self.assertEqual(len(unread), 1, 'only the corrupt profile is reported')
-            self.assertIn('1개', unread[0])
+            self.assertIn('1 local profile', unread[0])
             self.assertNotIn(tmp, ' '.join(result['warnings']), 'no local paths in warnings')
 
     def test_more_profiles_than_sqlite_can_attach_are_all_counted(self):
@@ -434,7 +434,7 @@ class ProfileAggregationTests(unittest.TestCase):
             self.assertEqual(row['api_calls'], 15)
             self.assertEqual(row['sessions'], 15)
             self.assertAlmostEqual(row['actual_cost_usd'], 0.5 + 14 * 0.25)
-            self.assertFalse([w for w in result['warnings'] if '읽지 못해' in w])
+            self.assertFalse([w for w in result['warnings'] if 'could not be read' in w])
 
     def test_cost_is_unknown_when_any_profile_lacks_it(self):
         from usage_core import build_summary
@@ -467,7 +467,7 @@ class ProfileAggregationTests(unittest.TestCase):
             self.assertEqual(totals['input_tokens'], 10 * count)
             self.assertEqual(totals['priced_models'], count)
             self.assertAlmostEqual(totals['api_value_usd'], count * 15 / 1_000_000)
-            self.assertTrue(any('합계는 전체 그룹 기준' in w for w in result['warnings']))
+            self.assertTrue(any('Totals cover all groups' in w for w in result['warnings']))
 
 
 class ReferencePriceTests(unittest.TestCase):
