@@ -64,7 +64,7 @@ const usageCSS = `
 .usage-plus .usage-plus-warning { color: var(--up-text); border-left: 2px solid var(--up-accent); padding-left: 10px; }
 .usage-plus .usage-plus-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 14px 20px; }
 .usage-plus .usage-plus-metrics { margin-top: 16px; }
-.usage-plus .usage-plus-metric, .usage-plus .usage-plus-account { min-width: 0; overflow-wrap: anywhere; background: var(--up-soft); border: 1px solid var(--up-line-soft); border-radius: 10px; padding: 16px 18px; }
+.usage-plus .usage-plus-metric { min-width: 0; overflow-wrap: anywhere; background: var(--up-soft); border: 1px solid var(--up-line-soft); border-radius: 10px; padding: 16px 18px; }
 .usage-plus .usage-plus-metric h2 { color: var(--up-muted); font-size: 12px; font-weight: 500; }
 .usage-plus .usage-plus-metric > strong { display: block; font-size: 28px; font-weight: 650; letter-spacing: -.03em; line-height: 1.2; margin: 6px 0 10px; }
 .usage-plus .usage-plus-metric p { color: var(--up-muted); font-size: 12px; }
@@ -73,9 +73,55 @@ const usageCSS = `
 .usage-plus .usage-plus-section > .usage-plus-grid { margin-top: 12px; }
 .usage-plus .usage-plus-notes { margin-top: 36px; padding-top: 20px; border-top: 1px solid var(--up-line-soft); }
 .usage-plus .usage-plus-notes h2 { color: var(--up-muted); font-size: 13px; margin-bottom: 8px; }
-.usage-plus .usage-plus-account h3 { margin-bottom: 4px; }
-.usage-plus .usage-plus-window { margin: 12px 0 8px; padding-top: 10px; border-top: 1px solid var(--up-line-soft); }
-.usage-plus progress { display: block; width: 100%; height: 6px; margin: 6px 0; accent-color: var(--up-accent); }
+.usage-plus .usage-plus-quota-title { display: flex; align-items: center; justify-content: space-between; margin-bottom: 9px; }
+.usage-plus .usage-plus-more { display: inline-flex; align-items: center; gap: 7px; border: 0; padding: 3px 2px; }
+.usage-plus .usage-plus-more::after { content: ''; width: 6px; height: 6px; border-right: 1.5px solid; border-bottom: 1.5px solid; transform: translateY(-2px) rotate(45deg); }
+.usage-plus .usage-plus-more[aria-expanded="true"]::after { transform: translateY(1px) rotate(225deg); }
+.usage-plus .usage-plus-quotas {
+  container: up-quota / inline-size;
+  border: 1px solid var(--up-line-soft); border-radius: 10px; overflow: hidden;
+  background: var(--up-soft); font-size: 12.5px; line-height: 1.45; overflow-wrap: anywhere;
+}
+.usage-plus .usage-plus-account, .usage-plus .usage-plus-quota-head {
+  display: grid; grid-template-columns: minmax(146px, 24%) minmax(0, 1fr); gap: 6px 14px;
+  padding: 6px 16px; border-top: 1px solid var(--up-line-soft);
+}
+.usage-plus .usage-plus-quota-head { border: 0; background: var(--up-soft); font-size: 11.5px; font-weight: 500; color: var(--up-muted); padding-block: 7px; }
+.usage-plus .usage-plus-account h3 { font-size: 13px; line-height: 24px; font-weight: 600; }
+.usage-plus .usage-plus-quota-line {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr) max(110px, 25%);
+  column-gap: 14px; align-items: center; word-break: keep-all;
+}
+.usage-plus .usage-plus-quota-line > :not(:first-child) { text-align: right; }
+.usage-plus .usage-plus-window .usage-plus-quota-line { min-height: 24px; }
+.usage-plus .usage-plus-remaining { display: flex; align-items: center; justify-content: flex-end; gap: 10px; font-weight: 600; }
+.usage-plus .usage-plus-remaining > span { min-width: min(56px, 100%); }
+.usage-plus .usage-plus-reset { font-size: 12px; color: color-mix(in srgb, var(--up-text) 68%, var(--up-muted)); }
+.usage-plus .usage-plus-unknown { color: var(--up-muted); font-weight: 400; font-size: 12px; }
+.usage-plus .usage-plus-window progress {
+  --up-fill: color-mix(in srgb, var(--ui-success, var(--color-success, var(--up-accent))) 80%, var(--up-text));
+  appearance: none; display: block; min-width: 0; flex: 1; width: 0; height: 5px;
+  border: 0; border-radius: 5px; overflow: hidden; background: color-mix(in srgb, var(--up-text) 12%, transparent);
+}
+.usage-plus .usage-plus-window progress[value="0"] { background: color-mix(in srgb, var(--ui-danger, var(--color-destructive, var(--up-muted))) 40%, transparent); }
+.usage-plus .usage-plus-window progress[data-low] { --up-fill: color-mix(in srgb, var(--ui-warning, var(--color-warning, var(--up-muted))) 87%, var(--up-text)); }
+.usage-plus .usage-plus-window progress::-webkit-progress-bar { background: transparent; }
+.usage-plus .usage-plus-window progress::-webkit-progress-value { border-radius: 5px; background: var(--up-fill); }
+.usage-plus .usage-plus-window progress::-moz-progress-bar { border-radius: 5px; background: var(--up-fill); }
+.usage-plus .usage-plus-breakdown { grid-column: 1 / -1; color: var(--up-muted); font-size: 12px; padding: 1px 0 6px; }
+.usage-plus .usage-plus-breakdown p + p { margin-top: 3px; }
+.usage-plus .usage-plus-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@container up-quota (max-width: 620px) {
+  .usage-plus .usage-plus-account, .usage-plus .usage-plus-quota-head { grid-template-columns: minmax(0, 1fr); row-gap: 2px; padding: 7px 12px; }
+  .usage-plus .usage-plus-quota-head > :first-child { display: none; }
+  .usage-plus .usage-plus-quota-line { column-gap: 8px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 100px; }
+  .usage-plus .usage-plus-remaining { gap: 6px; }
+  .usage-plus .usage-plus-remaining > span { min-width: min(48px, 100%); }
+}
+@container up-quota (max-width: 340px) {
+  .usage-plus .usage-plus-quota-line { grid-template-columns: minmax(0, 1fr) 50px min(38%, 90px); column-gap: 6px; }
+  .usage-plus .usage-plus-window progress { display: none; }
+}
 .usage-plus .usage-plus-table-scroll { overflow-x: auto; border: 1px solid var(--up-line-soft); border-radius: 10px; }
 .usage-plus table { border-collapse: collapse; width: 100%; font-size: 12px; }
 .usage-plus caption { text-align: left; color: var(--up-muted); padding: 10px 16px; border-bottom: 1px solid var(--up-line-soft); background: var(--up-soft); }
@@ -121,22 +167,130 @@ function QueryStatus({ title, query }) {
     failed || (stale && data.error) ? ` · ${String(query.error?.message || data?.error || '조회할 수 없습니다.')}` : '',
     (failed || stale) && data ? ' · 마지막 데이터 표시 (오래된 데이터일 수 있음)' : '');
 }
-function AccountCards({ data }) {
-  const accounts = (Array.isArray(data?.accounts) ? data.accounts : []).filter(a => a && a.status === 'ok');
+const providerNames = new Map([
+  ['antigravity-oauth', 'Google Antigravity'], ['anthropic', 'Anthropic'], ['openai-codex', 'OpenAI Codex'],
+  ['nous', 'Nous'], ['opencode-go', 'OpenCode Go'], ['openrouter', 'OpenRouter']
+]);
+const quotaNames = new Map([
+  ['Current session', '세션'], ['Session', '세션'], ['Current week', '주간'], ['Weekly', '주간'],
+  ['Opus week', 'Opus 주간'], ['Sonnet week', 'Sonnet 주간'], ['Monthly', '월간'],
+  ['Rolling window', '이동 한도'], ['Subscription', '구독'], ['API key quota', 'API 키']
+]);
+const creditNames = new Map([
+  ['Subscription credits', '구독 크레딧'], ['Top-up credits', '충전 크레딧'], ['Rollover', '이월 크레딧'],
+  ['Total usable', '사용 가능 합계'], ['Credits balance', '크레딧 잔액'],
+  ['제공자 크레딧 잔액', '크레딧 잔액'], ['제공자 선불 크레딧 잔액', '선불 크레딧']
+]);
+function resetMillis(value) {
+  if (finite(value)) return new Date(value * 1000).getTime();
+  // A period name, date alone or zone-less local time is not a reset instant.
+  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)$/i.test(value)) return NaN;
+  return Date.parse(value);
+}
+function quotaRows(a) {
+  const details = (Array.isArray(a.details) ? a.details : []).map(String);
+  const renewal = details.find(line => line.startsWith('Renews: '))?.slice(8);
+  const rows = (Array.isArray(a.windows) ? a.windows : []).filter(Boolean).map(w => {
+    const renews = a.provider === 'nous' && w.label === 'Subscription' && !w.reset_at;
+    return { ...w, name: quotaNames.get(w.label) || String(w.label || '한도').replace(/ 한도 \(현재 계정\)$/, ''),
+      at: resetMillis(renews ? renewal : w.reset_at), renewal: renews };
+  });
+  // Hermes supplies balances as labelled details, even for accounts with no percentage windows.
+  const notes = [];
+  for (const line of details) {
+    const credit = line.match(/^([^:]+): ((?:USD )?\$?-?\d[\d,]*(?:\.\d+)?|unlimited)$/);
+    if (credit && creditNames.has(credit[1])) {
+      const renews = credit[1] === 'Subscription credits';
+      rows.push({ name: creditNames.get(credit[1]), amount: credit[2] === 'unlimited' ? '무제한' : credit[2],
+        at: renews ? resetMillis(renewal) : NaN, renewal: renews });
+      continue;
+    }
+    const extra = line.match(/^Extra usage: (\d+\.\d+) \/ (\d+\.\d+) ([A-Z]{3})$/);
+    if (a.provider === 'anthropic' && extra && finite(Number(extra[1])) && finite(Number(extra[2]))) {
+      rows.push({ name: '추가 사용', amount: number(Math.max(0, Number(extra[2]) - Number(extra[1]))) + ' ' + extra[3] });
+    }
+    const bank = line.match(/^You have (\d+) resets? banked\b/);
+    if (a.provider === 'openai-codex' && bank) rows.push({ name: '추가 초기화', amount: bank[1] + '회' });
+    notes.push(line);
+  }
+  return { ...a, name: providerNames.get(a.provider) || String(a.provider || '제공자 미확인'), rows, notes };
+}
+function countdown(ms) {
+  if (ms <= 0) return '갱신 대기';
+  if (ms <= 60000) return Math.ceil(ms / 1000) + '초';
+  const minutes = Math.ceil(ms / 60000);
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor(minutes / 60) % 24;
+  return [days && days + '일', hours && hours + '시간', minutes % 60 && minutes % 60 + '분'].filter(Boolean).join(' ');
+}
+// One local clock for all rows. Fetch only the account snapshot when a displayed window rolls over.
+function useQuotaClock(accounts, refresh) {
+  const [, tick] = React.useReducer(n => n + 1, 0);
+  const now = Date.now();
+  let next = Infinity, firstReset = Infinity;
+  for (const account of accounts) {
+    for (const { at } of account.rows) {
+      if (!(at > now)) continue;
+      const left = at - now;
+      const unit = left <= 60000 ? 1000 : 60000;
+      next = Math.min(next, now + (left % unit || unit));
+      firstReset = Math.min(firstReset, at);
+    }
+  }
+  React.useEffect(() => {
+    if (!finite(next)) return;
+    const timer = setTimeout(() => {
+      tick();
+      if (Date.now() >= firstReset) refresh();
+    }, Math.max(1, next - Date.now()));
+    return () => clearTimeout(timer);
+  }, [next, firstReset, refresh]);
+  return now;
+}
+function QuotaLine({ provider, row, now, expanded }) {
+  const pct = row.remaining_percent;
+  const known = finite(pct) && pct >= 0 && pct <= 100;
+  const amount = row.amount || (known ? number(pct) + '%' : '미확인');
+  const scope = row.scope === 'model' ? '모델 범위' : '계정 공유 범위';
+  const resetLabel = row.renewal ? '갱신' : '초기화';
+  const exact = React.useMemo(() => finite(row.at) ? new Date(row.at).toLocaleString('ko-KR') : null, [row.at]);
+  const label = exact ? countdown(row.at - now) : row.amount && !row.renewal ? '—' : '미확인';
+  const detail = expanded && [!row.amount && scope, finite(row.used_percent) && '사용 ' + number(row.used_percent) + '%',
+    exact && resetLabel + ' ' + exact, row.detail && String(row.detail)].filter(Boolean).join(' · ');
+  return h('div', { className: 'usage-plus-window' },
+    h('div', { className: 'usage-plus-quota-line' },
+      h('span', { title: row.amount ? undefined : scope }, row.name),
+      h('div', { className: 'usage-plus-remaining' },
+        known && h('progress', { value: pct, max: 100, 'data-low': pct <= 20 || undefined,
+          'aria-label': provider + ' ' + row.name + ' 잔여량' }),
+        h('span', { className: !known && !row.amount ? 'usage-plus-unknown' : undefined },
+          h('span', { className: 'usage-plus-sr' }, '잔여 '), amount)),
+      exact ? h('time', { className: 'usage-plus-reset', dateTime: new Date(row.at).toISOString(),
+        title: resetLabel + ' ' + exact, 'aria-label': resetLabel + '까지 ' + label + ' · ' + exact }, label)
+        : h('span', { className: 'usage-plus-unknown' }, h('span', { className: 'usage-plus-sr' }, resetLabel + ': '), label)),
+    detail && h('div', { className: 'usage-plus-breakdown' }, detail));
+}
+function AccountQuotas({ data, refresh }) {
+  const [expanded, setExpanded] = React.useState(false);
+  const accounts = React.useMemo(() => (Array.isArray(data?.accounts) ? data.accounts : [])
+    .filter(a => a?.status === 'ok').map(quotaRows), [data?.accounts]);
+  const now = useQuotaClock(accounts, refresh);
   if (!accounts.length) return null;
-  return h('section', { className: 'usage-plus-section', 'aria-label': '계정 한도' }, h('h2', null, '계정 한도 및 제공자 정보'),
-    accounts.length ? h('div', { className: 'usage-plus-grid' }, ...accounts.map((a, i) => h('article', { key: `${a.provider}-${i}`, className: 'usage-plus-account' },
-      h('h3', null, a.provider === 'antigravity-oauth' ? 'Google Antigravity' : String(a.provider || '제공자 미확인')),
-      h('p', null, ({ ok: '정상', unavailable: '조회 불가', unsupported: '미지원', error: '조회 오류' })[a.status] || '상태 미확인'),
-      a.plan ? h('p', null, `플랜: ${a.plan}`) : null,
-      h('p', { className: 'usage-plus-muted' }, `출처: ${a.source || '미확인'} · 수집 시각: ${date(a.fetched_at)}`),
-      a.reason ? h('p', null, String(a.reason)) : null,
-      a.status === 'ok' ? (Array.isArray(a.windows) ? a.windows : []).map((w, j) => h('div', { key: j, className: 'usage-plus-window' },
-        h('strong', null, String(w.label || '한도')),
-        h('p', null, `${w.scope === 'model' ? '모델 범위' : '계정 공유 범위'} · 사용 ${finite(w.used_percent) ? number(w.used_percent) + '%' : '미확인'} · 잔여 ${finite(w.remaining_percent) ? number(w.remaining_percent) + '%' : '미확인'}`),
-        finite(w.used_percent) ? h('progress', { value: Math.max(0, Math.min(100, w.used_percent)), max: 100, 'aria-label': `${a.provider} ${w.label} 사용률` }) : null,
-        h('p', { className: 'usage-plus-muted' }, `초기화: ${date(w.reset_at)}`), w.detail ? h('p', null, String(w.detail)) : null)) : h('p', null, '잔여 한도 미확인 — 0으로 간주하지 않습니다.'),
-      ...(Array.isArray(a.details) ? a.details : []).map((d, j) => h('p', { key: `detail-${j}` }, `제공자 계정 정보: ${String(d)}`))))) : h('p', null, '표시할 계정 정보가 없습니다.'));
+  return h('section', { className: 'usage-plus-section', 'aria-label': '계정 한도' },
+    h('div', { className: 'usage-plus-quota-title' }, h('h2', null, '계정 한도'),
+      h('button', { type: 'button', className: 'usage-plus-more', 'aria-expanded': expanded,
+        onClick: () => setExpanded(v => !v) }, '상세 정보')),
+    h('div', { className: 'usage-plus-quotas' },
+      h('div', { className: 'usage-plus-quota-head', 'aria-hidden': true }, h('span', null, '제공자'),
+        h('div', { className: 'usage-plus-quota-line' }, h('span', null, '한도'), h('span', null, '잔여량'), h('span', null, '초기화까지'))),
+      accounts.map((a, i) => h('article', { key: a.provider + '-' + i, className: 'usage-plus-account' },
+        h('h3', null, a.name),
+        h('div', null, a.rows.length ? a.rows.map((row, j) =>
+          h(QuotaLine, { key: j, provider: a.name, row, now, expanded })) :
+          a.notes.map((note, j) => h('p', { key: j }, note))),
+        expanded && h('div', { className: 'usage-plus-breakdown' },
+          h('p', null, [a.plan, a.source, a.fetched_at && '수집 ' + date(a.fetched_at), a.reason].filter(Boolean).join(' · ')),
+          !!a.rows.length && a.notes.map((note, j) => h('p', { key: j }, note)))))));
 }
 // Provider rows are priced independently. Combine their results only for display.
 function modelGroups(rows) {
@@ -238,7 +392,7 @@ function UsageNotes({ days, summary, accounts }) {
     accounts?.fetched_at ? h('p', { className: 'usage-plus-muted' }, `계정 수집 시각 ${date(accounts.fetched_at)}`) : null,
     ...warnings.map((w, i) => h('p', { key: `warning-${i}`, className: 'usage-plus-muted' }, String(w))));
 }
-function UsageView({ days, setDays, summary, accounts, refresh }) {
+function UsageView({ days, setDays, summary, accounts, refresh, refreshQuotas }) {
   const t = summary.data?.totals;
   const groups = React.useMemo(() => modelGroups(summary.data?.models || []), [summary.data?.models]);
   const complete = t?.fully_priced_models ?? t?.priced_models;
@@ -252,7 +406,7 @@ function UsageView({ days, setDays, summary, accounts, refresh }) {
     t ? h('div', { className: 'usage-plus-grid usage-plus-metrics' },
       h('article', { className: 'usage-plus-metric' }, h('h2', null, 'API 호출'), h('strong', null, number(t.api_calls)), h('p', null, `입력 (캐시 제외) ${number(t.input_tokens)} · 출력 ${number(t.output_tokens)}`), h('p', null, `prompt ${number(t.prompt_tokens)} · 캐시 읽기 ${number(t.cache_read_tokens)}`)),
       h('article', { className: 'usage-plus-metric' }, h('h2', null, `API 환산 ${complete < count ? '부분 합계' : '합계'}`), h('strong', null, money(t.api_value_usd)), h('p', null, `가격 적용 ${number(complete)} / ${number(count)} ${t.unique_models == null ? '모델·제공자 조합' : '모델'}`))) : null,
-    h(AccountCards, { data: accounts.data }), summary.data ? h(ModelTable, { groups }) : null,
+    h(AccountQuotas, { data: accounts.data, refresh: refreshQuotas }), summary.data ? h(ModelTable, { groups }) : null,
     h(PricingStatus, { data: summary.data?.pricing, groups }),
     h(UsageNotes, { days, summary: summary.data, accounts: accounts.data }));
 }
@@ -278,15 +432,20 @@ function DesktopUsage({ ctx }) {
   });
   const summary = useResource('summary', 60000);
   const accounts = useResource('accounts', 300000);
-  function refresh() {
-    manual.current.add('summary').add('accounts');
-    void summary.refetch({ cancelRefetch: false });
+  function refreshQuotas() {
+    if (accounts.isFetching) return;
+    manual.current.add('accounts');
     void accounts.refetch({ cancelRefetch: false });
   }
-  return h(UsageView, { days, setDays, summary, accounts, refresh });
+  function refresh() {
+    manual.current.add('summary');
+    void summary.refetch({ cancelRefetch: false });
+    refreshQuotas();
+  }
+  return h(UsageView, { days, setDays, summary, accounts, refresh, refreshQuotas });
 }
 export default {
-  id: 'usage-plus', name: 'Usage+', version: '0.2.2', defaultEnabled: true,
+  id: 'usage-plus', name: 'Usage+', version: '0.2.3', defaultEnabled: true,
   register(ctx) {
     ctx.registerMany([
       { id: 'page', area: ROUTES_AREA, data: { path: '/usage-plus' }, render: () => h(UsageBoundary, null, h(DesktopUsage, { ctx })) },

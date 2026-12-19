@@ -5,6 +5,9 @@
   --ui-text-secondary: #94a3b8;
   --ui-stroke-secondary: #1e293b;
   --ui-accent: #818cf8;
+  --ui-success: #20b699;
+  --ui-warning: #f5a63c;
+  --ui-danger: #ef6565;
   color-scheme: dark;
 }
 
@@ -14,6 +17,9 @@
     --ui-text-secondary: #64748b;
     --ui-stroke-secondary: #e2e8f0;
     --ui-accent: #4f46e5;
+    --ui-success: #159f89;
+    --ui-warning: #e68e1e;
+    --ui-danger: #d73737;
     color-scheme: light;
   }
 }
