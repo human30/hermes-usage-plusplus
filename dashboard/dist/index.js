@@ -579,10 +579,24 @@ function usePolling(path, interval) {
     }
     loader.current = load;
     void load();
-    const timer = setInterval(load, interval);
+    // Every poll starts a worker process. Skip the polls of a hidden tab and
+    // catch up once when it is shown again, as the Desktop query client does.
+    const page = typeof document === 'undefined' ? null : document;
+    let missed = false;
+    const timer = setInterval(() => {
+      if (page?.visibilityState === 'hidden') { missed = true; return; }
+      return load();
+    }, interval);
+    const resume = () => {
+      if (!missed || page.visibilityState === 'hidden') return;
+      missed = false;
+      void load();
+    };
+    page?.addEventListener('visibilitychange', resume);
     return () => {
       active = false;
       clearInterval(timer);
+      page?.removeEventListener('visibilitychange', resume);
       clearTimeout(deadline);
       controller?.abort();
       if (loader.current === load) loader.current = null;

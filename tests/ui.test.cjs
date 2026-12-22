@@ -504,6 +504,32 @@ test('partial pricing within a provider remains partial on both surfaces', async
   }
 });
 
+test('dashboard pauses polling in a hidden tab and catches up once when shown', async () => {
+  const calls = [], listeners = new Set();
+  const page = { visibilityState: 'visible',
+    addEventListener: (type, fn) => { assert.equal(type, 'visibilitychange'); listeners.add(fn); },
+    removeEventListener: (type, fn) => listeners.delete(fn) };
+  const d = loadDashboard(async url => { calls.push(url); return url.includes('/summary') ? summary() : accounts(); },
+    undefined, { document: page });
+  const ui = await mount(d.Page);
+  const poll = async () => { await act(async () => { await [...d.timers.values()].find(t => t.ms === 60000).fn(); }); await flush(); };
+  const show = async state => { page.visibilityState = state; await act(async () => listeners.forEach(fn => fn())); await flush(); };
+  try {
+    assert.equal(calls.length, 2);
+    await poll();
+    assert.equal(calls.length, 3);
+    await show('hidden');
+    await poll(); await poll();
+    assert.equal(calls.length, 3, 'a hidden tab must not start workers');
+    await show('visible');
+    assert.equal(calls.length, 4);
+    assert.ok(calls[3].endsWith('/summary?days=30'));
+    await show('hidden'); await show('visible');
+    assert.equal(calls.length, 4, 'nothing was missed, so nothing is reloaded');
+  } finally { await ui.close(); }
+  assert.equal(listeners.size, 0);
+});
+
 test('dashboard releases a stalled refresh even if the host ignores AbortSignal', async () => {
   const timers = [];
   let hung = true;
