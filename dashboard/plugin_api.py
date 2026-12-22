@@ -16,13 +16,13 @@ router = APIRouter()
 
 
 @router.get('/summary')
-async def summary(days: int = Query(30, ge=1, le=365), refresh: bool = False):
-    return await asyncio.to_thread(_bridge.fetch_snapshot, 'summary', days, refresh=refresh)
+async def summary(days: int = Query(30, ge=1, le=365), refresh: bool = False, saved: bool = False):
+    return await asyncio.to_thread(_bridge.fetch_snapshot, 'summary', days, refresh=refresh, saved=saved)
 
 
 @router.get('/accounts')
-async def accounts(refresh: bool = False, background: bool = False):
-    return await asyncio.to_thread(_bridge.fetch_snapshot, 'accounts', refresh=refresh, background=background)
+async def accounts(refresh: bool = False, background: bool = False, saved: bool = False):
+    return await asyncio.to_thread(_bridge.fetch_snapshot, 'accounts', refresh=refresh, background=background, saved=saved)
 
 
 @router.get('/pricing')

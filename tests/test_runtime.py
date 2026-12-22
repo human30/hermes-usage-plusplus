@@ -48,6 +48,20 @@ class RuntimeTests(unittest.TestCase):
                     self.assertEqual(result.json()['status'],'error')
         asyncio.run(check())
 
+    def test_routes_ask_the_bridge_for_the_saved_answer_only_when_told_to(self):
+        from fastapi import FastAPI
+        import httpx
+        spec=importlib.util.spec_from_file_location('test_usage_saved_api',ROOT/'dashboard'/'plugin_api.py')
+        mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+        app=FastAPI(); app.include_router(mod.router)
+        async def check():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as client:
+                with patch.object(mod._bridge,'fetch_snapshot',return_value={'status':'ok'}) as fetch:
+                    for path in ('/summary?days=7','/summary?days=7&saved=true','/accounts','/accounts?saved=true'):
+                        self.assertEqual((await client.get(path)).status_code,200)
+                    self.assertEqual([c.kwargs['saved'] for c in fetch.call_args_list],[False,True,False,True])
+        asyncio.run(check())
+
     def test_register_refreshes_loaded_bridge_without_gateway_restart(self):
         import types
         spec=importlib.util.spec_from_file_location('usage_plus_refresh_test',ROOT/'__init__.py',submodule_search_locations=[str(ROOT)])

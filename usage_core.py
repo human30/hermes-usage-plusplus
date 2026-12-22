@@ -312,7 +312,9 @@ def _home_groups(db_path: Path, cutoff: float, deadline: float) -> tuple[list[di
         usage_cols = {r[1] for r in con.execute('PRAGMA table_info(session_model_usage)')}
         provider_col = provider_sql(usage_cols, session_cols)
         sums = ','.join(f'SUM(u.{key}) AS {key}' for key in COUNTERS)
-        source = '''FROM session_model_usage u JOIN sessions s ON s.id=u.session_id
+        # CROSS JOIN fixes the order in SQLite: start from the few sessions in the
+        # period, which Hermes already indexes, instead of every usage row ever written.
+        source = '''FROM sessions s CROSS JOIN session_model_usage u ON s.id=u.session_id
                     WHERE s.started_at >= ?'''
         sql = f'''SELECT u.model AS raw_model, {provider_col} AS provider,
                 MIN(IFNULL(u.billing_provider,'')) AS first_provider, MAX(IFNULL(u.billing_provider,'')) AS last_provider,
