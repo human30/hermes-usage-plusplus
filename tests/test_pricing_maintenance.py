@@ -180,6 +180,26 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(reports, [{'home': str(good.resolve()), 'complete': False, 'error': 'OSError'}])
 
+    def test_several_homes_share_one_download(self):
+        p = self.module()
+        catalog = json.dumps({'data': [
+            {'id': 'vendor/priced-model', 'pricing': {'prompt': '0.000002', 'completion': '0.000009'}}]}).encode()
+        payloads = {'nous': catalog, 'openai': p.pricing_catalog._SourceError('timeout')}
+        homes = [self.home / name for name in ('one', 'two', 'three')]
+        for home in homes:
+            home.mkdir()
+            write_usage(home, [('nous', 'vendor/priced-model', 1)])
+        with patch.object(p.pricing_catalog, '_fetch_sources', return_value=payloads) as fetch:
+            reports, code = p.run(homes)
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(code, 0)
+            for item in reports:
+                self.assertEqual((item['priced'], item['sources']['openai']['error']), (1, 'timeout'))
+            p.run(homes[:1])
+            self.assertEqual(fetch.call_count, 2)
+            p.run(homes, refresh=False)
+            self.assertEqual(fetch.call_count, 2)
+
     def test_discovery_covers_default_profile_and_every_profile_with_the_plugin(self):
         p = self.module()
         base = self.home / 'hermes'
