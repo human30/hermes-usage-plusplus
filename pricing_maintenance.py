@@ -138,11 +138,11 @@ def _write_report(home, report):
     return directory / REPORT_NAME
 
 
-def report(home, *, refresh=True):
+def report(home, *, refresh=True, payloads=None):
     """Refresh (optional) and audit one home. Returns the persisted report."""
     home = Path(home).resolve()
     if refresh:
-        pricing_catalog.refresh_prices(home)
+        pricing_catalog.refresh_prices(home, sources=payloads)
     snapshot = pricing_catalog.PriceSnapshot(home)
     status = snapshot.status()
     pairs = observed_models(home)
@@ -184,10 +184,14 @@ def discover_homes():
 
 def run(homes, *, refresh=True):
     reports, errors, incomplete = [], 0, 0
+    payloads = None
+    if refresh and len(homes) > 1:
+        # Public list prices are the same for every home: download them once.
+        payloads = pricing_catalog.fetch_payloads()
     for home in homes:
         try:
             home = Path(home).resolve()
-            item = report(home, refresh=refresh)
+            item = report(home, refresh=refresh, payloads=payloads)
         except Exception as exc:  # noqa: BLE001 - one bad home must not hide the others
             errors += 1
             reports.append({'home': str(home), 'complete': False, 'error': type(exc).__name__})

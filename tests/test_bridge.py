@@ -168,4 +168,37 @@ class IsolationTests(unittest.TestCase):
             self.assertFalse(bridge.fetch_snapshot('accounts', background=True, refresh=True)['explicit'])
             self.assertEqual(run.call_count, 4)
 
+    def test_every_poll_loads_new_data_even_when_it_arrives_slightly_early(self):
+        import bridge
+        from unittest.mock import patch
+        for kind, background, interval in (('summary', False, 60), ('accounts', True, 300)):
+            now, loads = [1000.0], []
+            def load(*args, **kwargs):
+                loads.append(now[0])
+                now[0] += 3  # A slow read must not extend the life of its result.
+                return {'status': 'ok', 'n': len(loads)}
+            with self.subTest(kind=kind), patch.object(bridge, 'CACHE', bridge.SnapshotCache()), \
+                    patch.object(bridge, 'run_child', load), patch.object(bridge.time, 'monotonic', lambda: now[0]):
+                seen = []
+                for poll, jitter in enumerate((0, .02, 0, .02, 0)):
+                    now[0] = 1000 + poll * interval + jitter
+                    seen.append(bridge.fetch_snapshot(kind, background=background)['n'])
+                self.assertEqual(seen, [1, 2, 3, 4, 5])
+                now[0] += 1  # A second window still shares the newest result.
+                self.assertEqual(bridge.fetch_snapshot(kind, background=background)['n'], 5)
+
+    def test_poll_after_an_explicit_read_never_restores_older_quotas(self):
+        import bridge
+        from unittest.mock import patch
+        reads = iter(range(1, 9))
+        with patch.object(bridge, 'CACHE', bridge.SnapshotCache()), patch.object(
+                bridge, 'run_child', side_effect=lambda *a, **k: {'status': 'ok', 'n': next(reads)}):
+            self.assertEqual(bridge.fetch_snapshot('accounts', background=True)['n'], 1)
+            self.assertEqual(bridge.fetch_snapshot('accounts', refresh=True)['n'], 2)
+            self.assertEqual(bridge.fetch_snapshot('accounts', background=True)['n'], 3)
+            self.assertEqual(bridge.fetch_snapshot('accounts', background=True)['n'], 3)
+            with patch.object(bridge, 'run_child', return_value=bridge.error_result('timeout')):
+                self.assertEqual(bridge.fetch_snapshot('accounts', refresh=True)['status'], 'error')
+            self.assertEqual(bridge.fetch_snapshot('accounts', background=True)['n'], 3)
+
 if __name__ == '__main__': unittest.main()

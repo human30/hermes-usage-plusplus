@@ -336,6 +336,8 @@ def _home_groups(db_path: Path, cutoff: float, deadline: float) -> tuple[list[di
             raw = row['raw_model']
             if not isinstance(raw, str) or not isinstance(row['provider'], str):
                 raise sqlite3.DataError('invalid model')
+            for key in (*COUNTERS, 'api_calls', 'main_calls', 'aux_calls', 'volume'):
+                row[key] = int(row[key] or 0)  # An infinite counter fails here, inside this profile.
             row['group_key'] = group_key(raw)
             providers.setdefault((row['group_key'], row['provider']), []).append(row)
         sessions = {key: variants[0]['sessions'] for (key, _), variants in providers.items()}
@@ -425,7 +427,8 @@ def build_summary(home: Path, days: int = 30, *, now=None, price_lookup=None, na
             rows, counts = _home_groups(h / 'state.db', cutoff, min(budget, start + QUERY_SECONDS))
             groups.extend(rows)
             sessions.update(counts)
-        except sqlite3.Error:  # corrupt, locked, incompatible or over budget: skip this profile only
+        except (sqlite3.Error, ValueError, OverflowError):
+            # Corrupt, locked, incompatible or over budget: skip this profile only.
             unreadable += 1
     models = _merge_groups(groups, sessions)
     warnings = ['Usage includes sessions started across local profiles during this period. Activity outside Hermes is excluded.',

@@ -465,9 +465,18 @@ def _parse_openai(document, checked_at):
 # Explicit API-ID map verified against Anthropic's official models overview.
 # No name-to-ID rewriting, dated snapshot inference, or third-party catalog fallback.
 ANTHROPIC_IDS = {
+    'Claude Fable 5.2': 'claude-fable-5-2',
     'Claude Fable 5.1': 'claude-fable-5-1',
+    'Claude Fable 5': 'claude-fable-5',
+    'Claude Mythos 5.2': 'claude-mythos-5-2',
+    'Claude Mythos 5.1': 'claude-mythos-5-1',
+    'Claude Mythos 5': 'claude-mythos-5',
+    'Claude Opus 5.6': 'claude-opus-5-6',
     'Claude Opus 5.5': 'claude-opus-5-5',
+    'Claude Opus 5': 'claude-opus-5',
+    'Claude Sonnet 5.6': 'claude-sonnet-5-6',
     'Claude Sonnet 5.5': 'claude-sonnet-5-5',
+    'Claude Sonnet 5': 'claude-sonnet-5',
     'Claude Haiku 5.5': 'claude-haiku-5-5',
     'Claude Opus 4.8': 'claude-opus-4-8',
     'Claude Opus 4.7': 'claude-opus-4-7',
@@ -477,6 +486,8 @@ ANTHROPIC_IDS = {
     'Claude Sonnet 4.5': 'claude-sonnet-4-5',
     'Claude Haiku 4.5': 'claude-haiku-4-5',
 }
+# The page marks retired and restricted models with icon-font glyphs in the name cell.
+_ICON_GLYPHS = re.compile('[\ue000-\uf8ff]')
 
 
 def _parse_anthropic(document, checked_at):
@@ -495,7 +506,7 @@ def _parse_anthropic(document, checked_at):
         if not cells:
             continue
         count += 1
-        label = ' '.join((cells[0]['anchor'] or cells[0]['text']).split())
+        label = ' '.join(_ICON_GLYPHS.sub(' ', cells[0]['anchor'] or cells[0]['text']).split())
         if label not in ANTHROPIC_IDS:
             continue
         if len(cells) != 6 or label in seen:
@@ -697,8 +708,13 @@ def _parse(name, payload, checked_at, deadline=None):
     return (_parse_openai if name == 'openai' else _parse_anthropic)(document, checked_at)
 
 
+def fetch_payloads() -> dict:
+    """Download every official source once, to share between several homes."""
+    return _fetch_sources(time.monotonic() + FETCH_BUDGET_SECONDS)
+
+
 def refresh_prices(home: Path, *, sources=None) -> dict:
-    """Refresh official sources; explicit payload mapping is for offline testing."""
+    """Refresh official sources, or apply payloads that were already downloaded."""
     started = time.monotonic()
     deadline = started + TOTAL_BUDGET_SECONDS
     now = time.time()
@@ -1001,13 +1017,18 @@ def status(home: Path) -> dict:
     return _status(_read(home))
 
 
+# One day plus an hour: the daily timer adds a random delay, so an exact 24-hour
+# limit reports healthy rates as outdated until that day's run finishes.
+STALE_AFTER_SECONDS = 25 * 3600
+
+
 def _status(data) -> dict:
     sources = {}
     now = time.time()
     for name, info in data['sources'].items():
         checked = info.get('checked_at')
         age = max(0, now - checked) if checked is not None else None
-        sources[name] = dict(info, age_seconds=age, stale=age is None or age > 86400)
+        sources[name] = dict(info, age_seconds=age, stale=age is None or age > STALE_AFTER_SECONDS)
     return dict(updated_at=data['updated_at'], sources=sources, price_count=len(data['prices']),
                 stale=not sources or any(s['stale'] for s in sources.values()),
                 healthy_sources=sum(s['status'] == 'ok' for s in sources.values()),

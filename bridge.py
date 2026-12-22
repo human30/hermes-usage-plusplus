@@ -10,6 +10,10 @@ import time
 from pathlib import Path
 
 MAX_RESPONSE_BYTES = 2_000_000
+# Slightly shorter than the 60s and 300s client polls, so that a poll arriving a
+# moment early still loads new data instead of replaying the previous answer.
+USAGE_TTL = 55
+ACCOUNTS_TTL = 290
 
 
 class SnapshotCache:
@@ -25,6 +29,10 @@ class SnapshotCache:
         if prior:
             return {**prior[1], 'status': 'stale', 'error': reason}
         return error_result(reason)
+
+    def discard(self, key):
+        with self._guard:
+            self._values.pop(key, None)
 
     def get(self, key, loader, *, ttl=60, queue_timeout=0, retain=True):
         with self._guard:
@@ -56,6 +64,8 @@ class SnapshotCache:
                     result = self._failure(key, 'Another request is running. Try again shortly.')
                 shared.set_result(result)
                 return result
+            # The data is as old as the start of the read, not its end.
+            loaded_at = time.monotonic()
             try:
                 result = loader()
                 if not isinstance(result, dict):
@@ -68,7 +78,7 @@ class SnapshotCache:
                 elif retain:
                     if len(self._values) >= 32 and key not in self._values:
                         self._values.pop(next(iter(self._values)))
-                    self._values[key] = (time.monotonic(), result)
+                    self._values[key] = (loaded_at, result)
             shared.set_result(result)
             return result
         finally:
@@ -101,11 +111,15 @@ def fetch_snapshot(kind, days=30, *, refresh=False, background=False):
         if background:
             command.append('--background')
         return run_child(command, timeout=30, env=env, scratch=home/'cache'/'scratch')
-    ttl = 300 if background else 60
+    ttl = ACCOUNTS_TTL if background else USAGE_TTL
     # An explicit read can contain a Google allowance tied to a particular login.
     # Coalesce concurrent requests, but never reuse it after the view closes.
-    return CACHE.get(key, load, ttl=0 if refresh else ttl, queue_timeout=6,
-                     retain=kind != 'accounts' or background)
+    result = CACHE.get(key, load, ttl=0 if refresh else ttl, queue_timeout=6,
+                       retain=kind != 'accounts' or background)
+    if kind == 'accounts' and not background and result.get('status') == 'ok':
+        # The next poll must not put back quotas older than the ones just shown.
+        CACHE.discard((*key[:-1], True))
+    return result
 
 
 def error_result(reason):

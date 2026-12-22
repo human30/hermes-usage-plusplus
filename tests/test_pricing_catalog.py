@@ -702,6 +702,35 @@ class CatalogTests(unittest.TestCase):
         self.assertIsNone(p.lookup_price(self.home, 'anthropic', 'claude-sonnet-4.5'))
         self.assertIsNotNone(p.lookup_price(self.home, 'custom', 'claude-sonnet-4-5'))
 
+    def test_anthropic_status_icons_do_not_drop_a_published_model(self):
+        p = self.module()
+        # Retired models lose their link and gain an icon glyph; restricted ones keep the link.
+        retired = anthropic_page(name='X').replace(b'<a>X</a>Optional description', 'Claude Sonnet 4.5\uf0f0'.encode())
+        for payload, model in ((retired, 'claude-sonnet-4-5'),
+                               (anthropic_page(name='Claude Mythos 5.2\ue0a1'), 'claude-mythos-5-2')):
+            with self.subTest(model=model):
+                p.refresh_prices(self.home, sources={'anthropic': payload})
+                self.assertEqual(p.lookup_price(self.home, 'anthropic', model).input_cost_per_million, Decimal('3'))
+
+    def test_anthropic_versions_never_share_a_tariff(self):
+        p = self.module()
+        self.assertEqual(len(set(p.ANTHROPIC_IDS.values())), len(p.ANTHROPIC_IDS))
+        for label, identifier in p.ANTHROPIC_IDS.items():
+            self.assertEqual(identifier, label.lower().replace(' ', '-').replace('.', '-'))
+        p.refresh_prices(self.home, sources={'anthropic': anthropic_page(name='Claude Opus 5')})
+        self.assertIsNotNone(p.lookup_price(self.home, 'anthropic', 'claude-opus-5-high'))
+        self.assertIsNone(p.lookup_price(self.home, 'anthropic', 'claude-opus-5-5'))
+
+    def test_daily_run_with_random_delay_never_reports_healthy_prices_as_outdated(self):
+        import time
+        from unittest.mock import patch
+        p = self.module()
+        p.refresh_prices(self.home, sources={'anthropic': anthropic_page()})
+        now = time.time()
+        for age, stale in ((24 * 3600 + 360, False), (26 * 3600, True)):
+            with self.subTest(age=age), patch.object(p.time, 'time', return_value=now + age):
+                self.assertEqual(p.status(self.home)['sources']['anthropic']['stale'], stale)
+
     def test_anthropic_tiered_cell_is_base_only_with_threshold_and_unknown_names_not_guessed(self):
         p = self.module()
         p.refresh_prices(self.home, sources={'anthropic': anthropic_page(
