@@ -6,6 +6,12 @@ const h = React.createElement;
 function resourcePath(path, refresh) {
   return refresh ? path + (path.includes('?') ? '&' : '?') + 'refresh=true' : path;
 }
+function savedPath(path) { return path + (path.includes('?') ? '&' : '?') + 'saved=true'; }
+// The gateway marks an answer it read back from disk. Anything else, such as a
+// live answer from an older plugin backend, is left to the normal request.
+function savedSnapshot(data) {
+  return data?.saved === true && data.status === 'ok' && !data.empty && finite(data.fetched_at) ? data : null;
+}
 const googleUltra = 'google-ai-ultra';
 // Keep the last explicit read in this mounted view only. The normal five-minute
 // poll and other providers' reset events must not start a Google Ultra request.
@@ -206,6 +212,7 @@ const usageCSS = `
 @container up-view (max-width: 420px) {
   .usage-plus .usage-plus-model-tools:has(input) { justify-content: space-between; width: 100%; }
 }
+.usage-plus [data-saved] { opacity: .68; }
 .usage-plus .usage-plus-foot { padding-top: 12px; border-top: 1px solid var(--up-line-soft); font-size: 12px; color: var(--up-muted); line-height: 1.55; overflow-wrap: anywhere; }
 .usage-plus .usage-plus-foot + .usage-plus-foot { margin-top: 12px; }
 .usage-plus .usage-plus-foot summary { display: flex; gap: 4px 12px; align-items: center; cursor: pointer; list-style: none; min-height: 24px; }
@@ -234,6 +241,10 @@ function QueryStatus({ title, query }) {
   const data = query.data;
   const failed = query.error || data?.status === 'error';
   const stale = data?.status === 'stale';
+  // Saved numbers must always say so, whether or not fresh ones are on the way.
+  const saved = data?.saved ? 'Showing saved data from ' + date(data.fetched_at) : null;
+  if (saved && !failed) return h('div', { role: 'status', 'aria-live': 'polite', className: 'usage-plus-status usage-plus-warning' },
+    `${title} · ${saved} · ${query.isFetching ? 'Refreshing…' : 'Out of date'}`);
   // Once data is healthy and settled, stay silent: caveats live in the notes at the bottom.
   if (!failed && !stale && !query.isLoading && !query.isFetching) return null;
   if (!failed && !stale && query.isFetching && data) return h('span', { className: 'usage-plus-sr', role: 'status' }, 'Refreshing ' + title);
@@ -241,6 +252,7 @@ function QueryStatus({ title, query }) {
     `${title} · `,
     query.isLoading ? 'Loading…' : failed ? 'Request failed' : query.isFetching ? 'Refreshing…' : 'Out of date',
     failed || (stale && data.error) ? ` · ${String(query.error?.message || data?.error || 'Could not load data.')}` : '',
+    saved ? ` · ${saved}, which is out of date` :
     (failed || stale) && data ? ' · Showing the last available data, which may be out of date' : '');
 }
 const providerNames = new Map([
@@ -333,14 +345,17 @@ function useQuotaClock(accounts, fetchedAt, refresh) {
   }, [next, expired, monthlyExpired, refresh]);
   return now;
 }
-function QuotaLine({ provider, row, now, expanded }) {
+function QuotaLine({ provider, row: live, now, expanded, saved }) {
+  // A saved reading says nothing about the period that began after its reset.
+  const passed = saved && finite(live.at) && live.at <= now;
+  const row = passed ? { ...live, amount: undefined, remaining_percent: null, used_percent: null } : live;
   const pct = row.remaining_percent;
   const known = finite(pct) && pct >= 0 && pct <= 100;
   const amount = row.amount || (known ? number(pct) + '%' : 'Unknown');
   const scope = row.scope === 'model' ? 'Per model' : 'Account-wide';
   const resetLabel = row.renewal ? 'Renews' : 'Resets';
   const exact = React.useMemo(() => finite(row.at) ? new Date(row.at).toLocaleString('en-US') : null, [row.at]);
-  const label = exact ? countdown(row.at - now) : row.amount && !row.renewal ? '—' : 'Unknown';
+  const label = passed ? 'Passed' : exact ? countdown(row.at - now) : row.amount && !row.renewal ? '—' : 'Unknown';
   const detail = expanded && [!row.amount && scope, finite(row.used_percent) && number(row.used_percent) + '% used',
     exact && resetLabel + ' ' + exact, row.detail && String(row.detail)].filter(Boolean).join(' · ');
   return h('div', { className: 'usage-plus-window' },
@@ -360,9 +375,11 @@ function AccountQuotas({ data, refresh }) {
   const [expanded, setExpanded] = React.useState(false);
   const accounts = React.useMemo(() => (Array.isArray(data?.accounts) ? data.accounts : [])
     .filter(a => a?.status === 'ok').map(quotaRows), [data?.accounts]);
-  const now = useQuotaClock(accounts, data?.fetched_at, refresh);
+  const saved = data?.saved || undefined;
+  // Only a fresh answer may ask for another one when a window rolls over.
+  const now = useQuotaClock(accounts, data?.fetched_at, saved ? null : refresh);
   if (!accounts.length) return null;
-  return h('section', { className: 'usage-plus-section', 'aria-label': 'Quotas' },
+  return h('section', { className: 'usage-plus-section', 'aria-label': 'Quotas', 'data-saved': saved },
     h('div', { className: 'usage-plus-section-title' }, h('h2', null, 'Quotas'),
       h('button', { type: 'button', className: 'usage-plus-more', 'aria-expanded': expanded,
         onClick: () => setExpanded(v => !v) }, 'Details')),
@@ -372,7 +389,7 @@ function AccountQuotas({ data, refresh }) {
       accounts.map((a, i) => h('article', { key: a.provider + '-' + i, className: 'usage-plus-account' },
         h('h3', null, a.name),
         h('div', null, a.rows.length ? a.rows.map((row, j) =>
-          h(QuotaLine, { key: j, provider: a.name, row, now, expanded })) :
+          h(QuotaLine, { key: j, provider: a.name, row, now, expanded, saved })) :
           a.notes.map((note, j) => h('p', { key: j }, note))),
         expanded && h('div', { className: 'usage-plus-breakdown' },
           h('p', null, [a.plan, a.source, a.fetched_at && 'Updated ' + date(a.fetched_at), a.reason].filter(Boolean).join(' · ')),
@@ -443,7 +460,7 @@ const ModelRows = React.memo(function ModelRows({ group }) {
     open && providers.map(row => h(UsageRow, { key: row.provider, m: row, detail: true, heading: row.provider || 'Unknown' })));
 });
 
-const ModelTable = React.memo(function ModelTable({ groups }) {
+const ModelTable = React.memo(function ModelTable({ groups, saved }) {
   const [detailed, setDetailed] = React.useState(false);
   const [search, setSearch] = React.useState('');
   const headers = ['Model / Provider', 'Calls', 'Tokens', 'Cache hit', 'USD', 'Avg speed'];
@@ -451,7 +468,7 @@ const ModelTable = React.memo(function ModelTable({ groups }) {
   const matches = query ? groups.filter(group => group.providers.some(m =>
     [m.model, m.provider, providerNames.get(m.provider), ...(Array.isArray(m.model_variants) ? m.model_variants : [])]
       .some(v => v && String(v).toLowerCase().includes(query)))) : groups;
-  return h('section', { className: 'usage-plus-section', 'aria-label': 'Model usage' },
+  return h('section', { className: 'usage-plus-section', 'aria-label': 'Model usage', 'data-saved': saved },
     h('div', { className: 'usage-plus-section-title' },
       h('h2', null, 'Model usage', h('span', { className: 'usage-plus-count' },
         (query ? number(matches.length) + ' / ' : '') + number(groups.length))),
@@ -469,7 +486,7 @@ const ModelTable = React.memo(function ModelTable({ groups }) {
         h('p', { className: 'usage-plus-empty', role: 'status' }, query ? 'No matching models.' : 'No models used in this period.')));
 });
 
-function PricingStatus({ data, groups }) {
+function PricingStatus({ data, groups, saved }) {
   if (!data) return null;
   const incomplete = m => !finite(m.api_value_usd) || m.api_value_partial;
   const unpriced = groups.filter(g => g.providers.some(incomplete));
@@ -480,7 +497,7 @@ function PricingStatus({ data, groups }) {
   const sources = Object.entries(data.sources || {});
   const warnings = sources.filter(([, info]) => info.status !== 'ok' || info.stale);
   const current = sources.filter(([, info]) => info.status === 'ok' && !info.stale);
-  const state = data.stale || !data.price_count ? 'Out of date' : warnings.length ? 'Check sources' : 'Up to date';
+  const state = saved ? 'Saved' : data.stale || !data.price_count ? 'Out of date' : warnings.length ? 'Check sources' : 'Up to date';
   return h('section', { className: 'usage-plus-section usage-plus-foot', 'aria-label': 'Pricing' },
     h('details', null,
       h('summary', null, h('strong', null, 'Pricing'), h('span', null, number(data.price_count) + ' rates · ' + state)),
@@ -517,6 +534,7 @@ function UsageNotes({ days, summary, accounts }) {
 function UsageView({ days, setDays, summary, accounts, refresh, refreshQuotas }) {
   const t = summary.data?.totals;
   const groups = React.useMemo(() => modelGroups(summary.data?.models || []), [summary.data?.models]);
+  const saved = summary.data?.saved || undefined;
   const complete = t?.fully_priced_models ?? t?.priced_models;
   const count = t?.unique_models ?? t?.models;
   const metric = (name, value) => h('article', { className: 'usage-plus-metric' }, h('h2', null, name), h('strong', null, value));
@@ -531,14 +549,14 @@ function UsageView({ days, setDays, summary, accounts, refresh, refreshQuotas })
             strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round' },
             h('path', { d: 'M20 10a8 8 0 1 0-1.3 7M20 4v6h-6' })), 'Refresh'))),
     h(QueryStatus, { title: 'Usage', query: summary }), h(QueryStatus, { title: 'Quotas', query: accounts }),
-    t && h('div', { className: 'usage-plus-metrics' },
+    t && h('div', { className: 'usage-plus-metrics', 'data-saved': saved },
       metric('API calls', number(t.api_calls)), metric('Input tokens', number(t.input_tokens)), metric('Output tokens', number(t.output_tokens)),
       metric(complete < count ? 'API value · partial' : 'API value', money(t.api_value_usd)),
       h('div', { className: 'usage-plus-summary-info' },
         h('span', null, 'Prompt ' + number(t.prompt_tokens) + ' · Cache reads ' + number(t.cache_read_tokens)),
         h('span', null, 'Priced ' + number(complete) + ' / ' + number(count) + ((t.unique_models == null ? ' model/provider pair' : ' model') + (count === 1 ? '' : 's'))))),
-    h(AccountQuotas, { data: accounts.data, refresh: accounts.isFetching ? null : refreshQuotas }), summary.data ? h(ModelTable, { groups }) : null,
-    h(PricingStatus, { data: summary.data?.pricing, groups }),
+    h(AccountQuotas, { data: accounts.data, refresh: accounts.isFetching ? null : refreshQuotas }), summary.data ? h(ModelTable, { groups, saved }) : null,
+    h(PricingStatus, { data: summary.data?.pricing, groups, saved }),
     h(UsageNotes, { days, summary: summary.data, accounts: accounts.data }));
 }
 
@@ -549,23 +567,42 @@ function DesktopUsage({ ctx }) {
   const epoch = gatewayActivationEpoch();
   const quotas = React.useMemo(quotaRequests, [profile, connection, epoch]);
   const manual = React.useRef(new Map());
-  const useResource = (kind, interval) => useQuery({
-    queryKey: ['usage-plus', profile, connection, epoch, kind, ...(kind === 'summary' ? [days] : [])],
-    queryFn: async ({ signal }) => {
-      const mode = manual.current.get(kind);
-      manual.current.delete(kind);
-      const path = kind === 'summary' ? resourcePath(`/summary?days=${days}`, mode) : quotas.path(mode);
-      const data = await ctx.rest(path, { timeoutMs: 45000 });
-      // ctx.rest has no AbortSignal option. Never publish a response from an old route.
-      if (signal.aborted || profile !== host.state.profile.get() || connection !== host.state.gateway.get() || epoch !== gatewayActivationEpoch()) {
-        const error = new Error('Connection changed. The previous response was discarded.'); error.name = 'AbortError'; throw error;
-      }
-      const snapshot = checkedSnapshot(data);
-      return kind === 'accounts' ? quotas.accept(path, snapshot) : snapshot;
-    },
-    refetchInterval: interval, staleTime: interval, retry: false, refetchOnWindowFocus: false,
-    ...(kind === 'accounts' ? { gcTime: 0, refetchOnMount: 'always' } : {})
-  });
+  // ctx.rest has no AbortSignal option. Never publish a response from an old route.
+  const request = async (path, signal) => {
+    const data = await ctx.rest(path, { timeoutMs: 45000 });
+    if (signal.aborted || profile !== host.state.profile.get() || connection !== host.state.gateway.get() || epoch !== gatewayActivationEpoch()) {
+      const error = new Error('Connection changed. The previous response was discarded.'); error.name = 'AbortError'; throw error;
+    }
+    return data;
+  };
+  const useResource = (kind, interval) => {
+    const scope = ['usage-plus', profile, connection, epoch];
+    const period = kind === 'summary' ? [days] : [];
+    const base = kind === 'summary' ? `/summary?days=${days}` : '/accounts';
+    const fresh = useQuery({
+      queryKey: [...scope, kind, ...period],
+      queryFn: async ({ signal }) => {
+        const mode = manual.current.get(kind);
+        manual.current.delete(kind);
+        const path = kind === 'summary' ? resourcePath(base, mode) : quotas.path(mode);
+        const snapshot = checkedSnapshot(await request(path, signal));
+        return kind === 'accounts' ? quotas.accept(path, snapshot) : snapshot;
+      },
+      refetchInterval: interval, staleTime: interval, retry: false, refetchOnWindowFocus: false,
+      ...(kind === 'accounts' ? { gcTime: 0, refetchOnMount: 'always' } : {})
+    });
+    // Fill an empty page with the last saved answer while the worker runs. It has
+    // its own key, so it can neither replace fresh data nor delay the next poll.
+    const last = useQuery({
+      queryKey: [...scope, 'saved', kind, ...period],
+      queryFn: async ({ signal }) => savedSnapshot(await request(savedPath(base), signal)),
+      enabled: !fresh.data, staleTime: Infinity, gcTime: 0, retry: false,
+      refetchOnWindowFocus: false, refetchOnReconnect: false
+    });
+    const { data, error, isLoading, isFetching, refetch } = fresh;
+    const saved = data ? null : last.data;
+    return { data: data ?? saved ?? undefined, error, isLoading: isLoading && !saved, isFetching, refetch };
+  };
   const summary = useResource('summary', 60000);
   const accounts = useResource('accounts', 300000);
   function refreshQuotas(mode = 'explicit') {
@@ -581,7 +618,7 @@ function DesktopUsage({ ctx }) {
   return h(UsageView, { days, setDays, summary, accounts, refresh, refreshQuotas });
 }
 export default {
-  id: 'usage-plus', name: 'Usage+', version: '0.2.7', defaultEnabled: true,
+  id: 'usage-plus', name: 'Usage+', version: '0.2.8', defaultEnabled: true,
   register(ctx) {
     ctx.registerMany([
       { id: 'page', area: ROUTES_AREA, data: { path: '/usage-plus' }, render: () => h(UsageBoundary, null, h(DesktopUsage, { ctx })) },

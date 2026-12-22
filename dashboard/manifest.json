@@ -3,7 +3,7 @@
   "label": "Usage+",
   "description": "Model usage, speed, cache performance, API value and remaining quotas",
   "icon": "BarChart3",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "tab": {"path": "/usage-plus", "position": "after:analytics"},
   "slots": ["analytics:top"],
   "entry": "dist/index.js",

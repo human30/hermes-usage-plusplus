@@ -21,6 +21,10 @@ const pricing = () => ({ updated_at: 1700000000, price_count: 1006, stale: false
 const summary = (overrides = {}) => ({ status: 'ok', fetched_at: 1700000000, period_days: 30, period_basis: 'session_started_at', models: [{ model: '<img src=x onerror=alert(1)>', provider: 'fixture', billing_mode: 'subscription', api_calls: 3, main_calls: 2, aux_calls: 1, sessions: 1, input_tokens: 100, output_tokens: 20, cache_read_tokens: 40, cache_write_tokens: 10, prompt_tokens: 150, reasoning_tokens: 5, cache_hit_pct: null, cache_status: 'unreported', actual_cost_usd: 0, estimated_cost_usd: null, api_value_usd: null, pricing_source: null, pricing_version: null, pricing_basis: null, pricing_provider: null, pricing_model: null, model_variants: ['<img src=x onerror=alert(1)>'], avg_tps: 2, avg_latency_s: 10, timing_samples: 1 }], totals: { api_calls: 3, input_tokens: 100, output_tokens: 20, prompt_tokens: 150, cache_read_tokens: 40, api_value_usd: null, priced_models: 0, models: 1 }, pricing: pricing(), warnings: ['Test warning'], ...overrides });
 const accounts = () => ({ status: 'ok', fetched_at: 1700000000, accounts: [{ provider: 'unsupported-provider', status: 'unsupported', source: null, fetched_at: null, plan: null, windows: [], details: [], reason: 'Provider unsupported' }, { provider: 'working-provider', status: 'ok', source: 'provider', fetched_at: 1700000000, plan: 'Pro', windows: [{ label: '5h', used_percent: 25, remaining_percent: 75, reset_at: null, scope: 'account', detail: 'Shared quota' }], details: ['Credits balance: USD 12'], reason: null }], warnings: [] });
 function atom(value) { const subs = new Set(); return { get: () => value, subscribe: cb => (subs.add(cb), () => subs.delete(cb)), set(v) { value = v; subs.forEach(cb => cb()); } }; }
+// Every page also asks for the last saved answer. Tests that are not about it see an
+// empty one, answered here, so their request lists hold only live requests.
+const nothingSaved = async () => ({ status: 'ok', saved: true, empty: true });
+const withSaved = fetcher => (url, options) => url.includes('saved=true') ? (fetcher.saved || nothingSaved)(url, options) : fetcher(url, options);
 function loadDesktop(fetcher, clock = {}) {
   const contributions = [], options = [];
   const host = { state: { profile: atom('fixture-profile'), gateway: atom('open') } };
@@ -28,7 +32,7 @@ function loadDesktop(fetcher, clock = {}) {
   const context = vm.createContext({ React, ...sdk, console, URL, AbortController, setTimeout, clearTimeout, setInterval, clearInterval, ...clock });
   const source = fs.readFileSync(path.join(base, 'desktop/plugin.js'), 'utf8').replace(/^import .*?;?\s*$/gm, '').replace('export default', 'globalThis.plugin =');
   vm.runInContext(source, context);
-  context.plugin.register({ rest: fetcher, registerMany: c => contributions.push(...c) });
+  context.plugin.register({ rest: withSaved(fetcher), registerMany: c => contributions.push(...c) });
   const route = contributions.find(c => c.area === 'routes');
   return { Page: () => route.render(), contributions, options, plugin: context.plugin, host };
 }
@@ -47,7 +51,7 @@ async function click(ui, label) { await act(async () => button(ui, label).click(
 function deferred() { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; }
 function loadDashboard(fetcher, timeout = setTimeout, clock = {}) {
   const registrations = [], slots = [], timers = new Map(); let id = 0;
-  const context = vm.createContext({ window: { __HERMES_PLUGIN_SDK__: { React, fetchJSON: fetcher }, __HERMES_PLUGINS__: { register: (...args) => registrations.push(args), registerSlot: (...args) => slots.push(args) } }, console, URL, AbortController, setInterval: (fn, ms) => { timers.set(++id, { fn, ms }); return id; }, clearInterval: id => timers.delete(id), setTimeout: timeout, clearTimeout, ...clock });
+  const context = vm.createContext({ window: { __HERMES_PLUGIN_SDK__: { React, fetchJSON: withSaved(fetcher) }, __HERMES_PLUGINS__: { register: (...args) => registrations.push(args), registerSlot: (...args) => slots.push(args) } }, console, URL, AbortController, setInterval: (fn, ms) => { timers.set(++id, { fn, ms }); return id; }, clearInterval: id => timers.delete(id), setTimeout: timeout, clearTimeout, ...clock });
   vm.runInContext(fs.readFileSync(path.join(base, 'dashboard/dist/index.js'), 'utf8'), context);
   return { Page: registrations[0]?.[1], registrations, slots, timers };
 }
@@ -889,4 +893,154 @@ test('a background poll crossing the monthly reset cannot leave the old allowanc
       assert.match(text(ui), /Monthly \(Hermes\).*Remaining 100%/);
     } finally { await ui.close(); }
   }
+});
+
+const lastUsage = (model = 'SAVED-MODEL', days = 30) => ({ ...summary(), period_days: days, saved: true, fetched_at: 1600000000,
+  models: [{ ...summary().models[0], model }] });
+const savedLine = /Usage · Showing saved data from [^·]+ · Refreshing…/;
+
+test('both surfaces fill the empty page with saved data, say so, and let fresh data replace it', async () => {
+  for (const desktop of [true, false]) {
+    const usage = deferred(), quotas = deferred(), saved = [];
+    const fetcher = path => path.includes('/summary') ? usage.promise : quotas.promise;
+    fetcher.saved = async path => {
+      saved.push(path.replace('/api/plugins/usage-plus', ''));
+      return path.includes('/summary') ? lastUsage() : { ...accounts(), saved: true, fetched_at: 1600000000 };
+    };
+    const d = desktop ? loadDesktop(fetcher) : loadDashboard(fetcher);
+    const ui = await mount(d.Page, desktop);
+    try {
+      assert.deepEqual(saved.sort(), ['/accounts?saved=true', '/summary?days=30&saved=true']);
+      assert.match(text(ui), /SAVED-MODEL/); assert.match(text(ui), /working-provider/);
+      assert.match(text(ui), savedLine);
+      assert.match(text(ui), /Quotas · Showing saved data from [^·]+ · Refreshing…/);
+      assert.match(text(ui), /1,006 rates · Saved/);
+      assert.doesNotMatch(text(ui), /Loading/);
+      assert.equal(ui.container.querySelectorAll('[data-saved]').length, 3);
+      assert.equal(button(ui, 'Refresh').disabled, true);
+      await act(async () => { usage.resolve(summary({ models: [{ ...summary().models[0], model: 'FRESH-MODEL' }] })); });
+      await flush();
+      assert.match(text(ui), /FRESH-MODEL/); assert.doesNotMatch(text(ui), /SAVED-MODEL|Usage · Showing saved data/);
+      assert.match(text(ui), /Quotas · Showing saved data/, 'each part is replaced on its own');
+      await act(async () => { quotas.resolve(accounts()); });
+      await flush();
+      assert.doesNotMatch(text(ui), /saved data|rates · Saved/);
+      assert.equal(ui.container.querySelectorAll('[data-saved]').length, 0);
+      assert.equal(button(ui, 'Refresh').disabled, false);
+    } finally { await ui.close(); }
+  }
+});
+
+test('a late, failed or unmarked saved answer never reaches either surface', async () => {
+  for (const desktop of [true, false]) {
+    const late = deferred();
+    const fetcher = async path => path.includes('/summary') ? summary() : accounts();
+    fetcher.saved = path => path.includes('/summary') ? late.promise : Promise.reject(new Error('Saved read failed'));
+    const d = desktop ? loadDesktop(fetcher) : loadDashboard(fetcher);
+    let ui = await mount(d.Page, desktop);
+    try {
+      assert.match(text(ui), /Calls 3/);
+      await act(async () => late.resolve(lastUsage())); await flush();
+      assert.match(text(ui), /Calls 3/);
+      assert.doesNotMatch(text(ui), /SAVED-MODEL|saved data|Saved read failed/);
+    } finally { await ui.close(); }
+    // An older backend ignores the parameter and answers with an ordinary snapshot.
+    const waiting = path => path.includes('/summary') ? deferred().promise : Promise.resolve(accounts());
+    for (const answer of [{ ...lastUsage(), saved: undefined }, { ...lastUsage(), status: 'stale' },
+                          { ...lastUsage(), fetched_at: null }, { status: 'ok', saved: true, empty: true }, null]) {
+      waiting.saved = async () => answer;
+      const loader = desktop ? loadDesktop(waiting) : loadDashboard(waiting);
+      ui = await mount(loader.Page, desktop);
+      try { assert.match(text(ui), /Usage · Loading/); assert.doesNotMatch(text(ui), /SAVED-MODEL|saved data/); }
+      finally { await ui.close(); }
+    }
+  }
+});
+
+test('a failed refresh keeps saved numbers labelled as out of date until one succeeds', async () => {
+  for (const desktop of [true, false]) {
+    let fail = true;
+    const fetcher = async path => {
+      if (fail) throw new Error('Gateway unreachable');
+      return path.includes('/summary') ? summary() : accounts();
+    };
+    fetcher.saved = async path => path.includes('/summary') ? lastUsage() : { ...accounts(), saved: true, fetched_at: 1600000000 };
+    const d = desktop ? loadDesktop(fetcher) : loadDashboard(fetcher);
+    const ui = await mount(d.Page, desktop);
+    try {
+      assert.match(text(ui), /SAVED-MODEL/);
+      assert.match(text(ui), /Usage · Request failed · Gateway unreachable · Showing saved data from [^·]+, which is out of date/);
+      assert.equal(ui.container.querySelectorAll('[role="alert"]').length, 2);
+      assert.equal(ui.container.querySelectorAll('[data-saved]').length, 3);
+      fail = false;
+      await click(ui, 'Refresh');
+      assert.match(text(ui), /Calls 3/); assert.doesNotMatch(text(ui), /SAVED-MODEL|saved data|Gateway unreachable/);
+    } finally { await ui.close(); }
+  }
+});
+
+test('changing the period shows only the saved data of that period', async () => {
+  for (const desktop of [true, false]) {
+    const old = deferred();
+    const fetcher = path => path.includes('/summary') ? deferred().promise : Promise.resolve(accounts());
+    fetcher.saved = path => !path.includes('/summary') ? nothingSaved() :
+      path.includes('days=30') ? old.promise : Promise.resolve(lastUsage('SAVED-7-DAY', 7));
+    const d = desktop ? loadDesktop(fetcher) : loadDashboard(fetcher);
+    const ui = await mount(d.Page, desktop);
+    try {
+      await click(ui, '7D');
+      assert.match(text(ui), /SAVED-7-DAY/); assert.match(text(ui), savedLine);
+      await act(async () => old.resolve(lastUsage('SAVED-30-DAY'))); await flush();
+      assert.match(text(ui), /SAVED-7-DAY/); assert.doesNotMatch(text(ui), /SAVED-30-DAY/);
+    } finally { await ui.close(); }
+  }
+});
+
+test('desktop never carries saved data over to another profile', async () => {
+  const fetcher = () => deferred().promise;
+  let profile = 'FIRST';
+  fetcher.saved = async path => path.includes('/summary') ? lastUsage(profile + '-PROFILE') : nothingSaved();
+  const d = loadDesktop(fetcher);
+  const ui = await mount(d.Page, true);
+  try {
+    assert.match(text(ui), /FIRST-PROFILE/);
+    profile = 'SECOND';
+    await act(async () => { d.host.state.profile.set('second-profile'); });
+    assert.doesNotMatch(text(ui), /FIRST-PROFILE/);
+    await flush();
+    assert.match(text(ui), /SECOND-PROFILE/);
+  } finally { await ui.close(); }
+});
+
+test('a saved quota past its reset is not shown as current and starts no request of its own', async () => {
+  for (const desktop of [true, false]) {
+    const { clock, pending } = quotaClock();
+    const last = { ...accounts(), saved: true, fetched_at: clock.Date.now() / 1000 - 600 };
+    last.accounts[1].windows[0].reset_at = last.fetched_at + 60;
+    const calls = [];
+    const fetcher = async path => {
+      if (path.includes('/summary')) return summary();
+      calls.push(path); throw new Error('Offline');
+    };
+    fetcher.saved = path => path.includes('/summary') ? nothingSaved() : Promise.resolve(last);
+    const loader = desktop ? loadDesktop(fetcher, clock) : loadDashboard(fetcher, undefined, clock);
+    const ui = await mount(loader.Page, desktop);
+    try {
+      await flush();
+      const quota = ui.container.querySelector('.usage-plus-window');
+      assert.match(quota.textContent, /Remaining Unknown.*Passed/); assert.doesNotMatch(quota.textContent, /75%|Updating/);
+      assert.equal(calls.length, 1, 'only the normal request was made');
+    } finally { await ui.close(); }
+    assert.equal(pending.size, 0);
+  }
+});
+
+test('closing the dashboard cancels the saved read as well', async () => {
+  let signal;
+  const fetcher = () => deferred().promise;
+  fetcher.saved = (url, options) => { signal = options.signal; return deferred().promise; };
+  const ui = await mount(loadDashboard(fetcher).Page);
+  assert.equal(signal.aborted, false);
+  await ui.close();
+  assert.equal(signal.aborted, true);
 });

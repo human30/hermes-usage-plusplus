@@ -1,6 +1,7 @@
 """Thin gateway bridge. Heavy imports, SQL and HTTP run in killable child processes."""
 from __future__ import annotations
 from concurrent.futures import Future, TimeoutError
+import hashlib
 import json
 import math
 import os
@@ -14,6 +15,20 @@ MAX_RESPONSE_BYTES = 2_000_000
 # moment early still loads new data instead of replaying the previous answer.
 USAGE_TTL = 55
 ACCOUNTS_TTL = 290
+# The last good answer is kept on disk only to fill the page until fresh data
+# arrives. Raise the version whenever the saved fields change meaning.
+SAVED_VERSION = 1
+SAVED_DAYS = {7, 30, 90}
+SAVED_MAX_AGE = 7 * 86400
+_MODEL_FIELDS = ('model', 'model_key', 'provider', 'billing_mode', 'billing_modes', 'model_variants',
+                 'sessions', 'model_sessions', 'api_calls', 'main_calls', 'aux_calls',
+                 'input_tokens', 'output_tokens', 'reasoning_tokens', 'prompt_tokens',
+                 'cache_read_tokens', 'cache_write_tokens', 'cache_hit_pct',
+                 'actual_cost_usd', 'estimated_cost_usd', 'api_value_usd', 'api_value_partial',
+                 'pricing_basis', 'pricing_provider', 'pricing_model',
+                 'avg_tps', 'avg_latency_s', 'timing_samples', 'timing_scope')
+_ACCOUNT_FIELDS = ('provider', 'status', 'source', 'fetched_at', 'plan', 'windows', 'details', 'reason')
+_SOURCE_FIELDS = ('status', 'count', 'checked_at', 'stale')
 
 
 class SnapshotCache:
@@ -91,13 +106,87 @@ class SnapshotCache:
 CACHE = SnapshotCache()
 
 
-def fetch_snapshot(kind, days=30, *, refresh=False, background=False):
+def _pick(row, fields):
+    return {key: row[key] for key in fields if key in row}
+
+
+def _saved_view(kind, result):
+    """Only what the page shows, without anything tied to one particular login."""
+    view = _pick(result, ('status', 'fetched_at', 'warnings'))
+    if kind == 'accounts':
+        # The Google AI Ultra allowance belongs to one login and is never written to disk.
+        view['accounts'] = [_pick(row, _ACCOUNT_FIELDS) for row in result['accounts']
+                            if row['status'] == 'ok' and row['provider'] != 'google-ai-ultra']
+        return view
+    view['models'] = [_pick(row, _MODEL_FIELDS) for row in result['models']]
+    view['totals'] = result['totals']
+    pricing = result.get('pricing') or {}
+    view['pricing'] = {**_pick(pricing, ('price_count', 'stale', 'notice')), 'sources': {
+        name: _pick(info, _SOURCE_FIELDS) for name, info in (pricing.get('sources') or {}).items()}}
+    return view
+
+
+def _saved_file(home, kind, days):
+    name = f'summary-{days}' if kind == 'summary' else kind
+    return Path(home) / 'cache' / 'usage-plus' / 'last' / f'{name}.json'
+
+
+def _saved_header(kind, days, body):
+    # The digest rejects a cut-off or edited file as a whole, so the page never
+    # has to cope with a half-valid one.
+    label = f'{kind}-{days}' if kind == 'summary' else kind
+    return f'usage-plus {SAVED_VERSION} {label} {hashlib.sha256(body).hexdigest()}'.encode()
+
+
+def save_last(home, kind, days, result):
+    """Best effort: a page that cannot be saved is still a good page."""
+    if kind == 'summary' and days not in SAVED_DAYS:
+        return
+    temporary = None
+    try:
+        path = _saved_file(home, kind, days)
+        body = json.dumps(_saved_view(kind, result), allow_nan=False, separators=(',', ':')).encode()
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # mkstemp creates the file readable by its owner only; the rename keeps that.
+        handle, temporary = tempfile.mkstemp(prefix='.last-', suffix='.tmp', dir=path.parent)
+        with os.fdopen(handle, 'wb') as stream:
+            stream.write(_saved_header(kind, days, body) + b'\n' + body)
+        os.replace(temporary, path)
+        temporary = None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        pass
+    finally:
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def read_last(home, kind, days):
+    """The last good answer, marked as saved. Never starts a worker or asks a provider."""
+    try:
+        with _saved_file(home, kind, days).open('rb') as stream:
+            header, _, body = stream.read(MAX_RESPONSE_BYTES + 1).partition(b'\n')
+        if header == _saved_header(kind, days, body):
+            result = json.loads(body, parse_float=_finite_number, parse_constant=_finite_number)
+            # A few minutes of clock correction are normal; more means an unusable time.
+            if -300 < time.time() - result['fetched_at'] < SAVED_MAX_AGE:
+                return {**result, 'saved': True}
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        pass
+    return {'status': 'ok', 'saved': True, 'empty': True}
+
+
+def fetch_snapshot(kind, days=30, *, refresh=False, background=False, saved=False):
     import sys
     import hermes_constants
     from tools.environments.local import served_profile_child_env
     home = Path(hermes_constants.get_hermes_home())
     if kind not in {'summary','accounts','pricing-status'}:
         return error_result('Unsupported request')
+    if saved:
+        return read_last(home, kind, days)
     background = kind == 'accounts' and background
     key = (str(home.resolve()), kind, days if kind=='summary' else 0, background)
     def load():
@@ -110,7 +199,10 @@ def fetch_snapshot(kind, days=30, *, refresh=False, background=False):
                    '--home', str(home), '--days', str(days)]
         if background:
             command.append('--background')
-        return run_child(command, timeout=30, env=env, scratch=home/'cache'/'scratch')
+        result = run_child(command, timeout=30, env=env, scratch=home/'cache'/'scratch')
+        if result.get('status') == 'ok' and kind != 'pricing-status':
+            save_last(home, kind, days, result)
+        return result
     ttl = ACCOUNTS_TTL if background else USAGE_TTL
     # An explicit read can contain a Google allowance tied to a particular login.
     # Coalesce concurrent requests, but never reuse it after the view closes.
