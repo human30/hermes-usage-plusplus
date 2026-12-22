@@ -421,6 +421,19 @@ class ProfileAggregationTests(unittest.TestCase):
             self.assertIn('1 local profile', unread[0])
             self.assertNotIn(tmp, ' '.join(result['warnings']), 'no local paths in warnings')
 
+    def test_unusable_counters_in_one_profile_do_not_fail_the_others(self):
+        from contextlib import closing
+        from usage_core import build_summary
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for name in ('good', 'bad'):
+                write_routes(base / 'profiles' / name, [('s', 'nous', '')], [('s', 'vendor/m', 'nous', 2, '')])
+            with closing(sqlite3.connect(base / 'profiles' / 'bad' / 'state.db')) as con, con:
+                con.execute('UPDATE session_model_usage SET input_tokens=?', (float('inf'),))
+            result = build_summary(base / 'profiles' / 'good', 7, now=1000010, price_lookup=lambda p, m: None)
+            self.assertEqual((result['status'], result['totals']['api_calls']), ('ok', 2))
+            self.assertTrue(any('1 local profile' in w for w in result['warnings']))
+
     def test_more_profiles_than_sqlite_can_attach_are_all_counted(self):
         from usage_core import build_summary
         with tempfile.TemporaryDirectory() as tmp:
