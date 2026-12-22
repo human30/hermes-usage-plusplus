@@ -18,8 +18,12 @@ class DocumentTests(unittest.TestCase):
         def parse(text):
             return catalog._parse('google', '<pre>' + escape(text) + '</pre>', 1000)[0]
 
-        row, = parse(section + unpriced)
+        row, routed = parse(section + unpriced)
         self.assertEqual((row['model'], row['input_cost_per_million']), ('gemini-4-carbon', '2'))
+        self.assertEqual((routed['model'], routed['input_cost_per_million']), ('gemini-4-argon', '2'))
+        # The page also draws anchorless tables once its scripts have run.
+        drawn = '<pre>' + escape(section) + '</pre>' + table.replace('$2', '$9')
+        self.assertEqual(catalog._parse('google', drawn, 1000)[0][0]['input_cost_per_million'], '2')
         for text in (section + '\n' + section, section.replace('Standard', 'Batch'),
                      section.replace('1M tokens', '1K tokens'), section.replace('</table>', '')):
             with self.assertRaises(ValueError):

@@ -35,7 +35,12 @@ HIVE_MODEL_IDS = {
     'DeepSeek-V4.1-Flash': 'deepseek-ai/deepseek-v4.1-flash',
     'DeepSeek-V4.1-Flash-1017': 'deepseek-ai/deepseek-v4.1-flash-1017',
     'Z.AI GLM-5.3-Flash': 'zai-org/glm-5.3-flash',
+    # The price row links to https://docs.thehive.ai/docs/hive-vision-language-model-vlm,
+    # whose requests name this key.
+    'DeployVLM': 'hive/vision-language-model',
 }
+# Published with input and output rates only; its cache-read rate stays unknown.
+HIVE_NO_CACHE_RATE = frozenset({'hive/vision-language-model'})
 HIVE_SECTION = 'Large Language Models'
 HIVE_RATE = re.compile(r'\$([0-9]+(?:\.[0-9]+)?) / 1M (Input|Output|Cache Read) Tokens')
 HIVE_UNITS = {'Input': 'input_cost_per_million',
@@ -64,6 +69,17 @@ GOOGLE_MODEL_SECTIONS = {
     'gemini-2.5-pro': 'gemini-2.5-pro',
     'gemini-2.5-flash': 'gemini-2.5-flash',
     'gemini-2.5-flash-lite': 'gemini-2.5-flash-lite',
+}
+# The section names both IDs above its one table.
+GOOGLE_SECTION_ALIASES = {'gemini-3.1-pro-preview': ('gemini-3.1-pro-preview-customtools',)}
+# Retired IDs that Google still serves by routing them to a successor "at" that
+# successor's rates, in the words of https://aistudio.google.com/docs/deprecations.
+# Used only once the ID has no price table of its own. Other retired IDs, whose
+# billing rate the page does not state, stay unpriced.
+GOOGLE_ROUTED_MODELS = {
+    'gemini-4-argon': 'gemini-4-carbon',
+    'gemini-2.5-pro': 'gemini-3.8-flash',
+    'gemini-2.5-flash': 'gemini-3.5-flash-lite',
 }
 GOOGLE_PAID_HEADER = 'Paid Tier, per 1M tokens in USD'
 GOOGLE_IMPLICIT_CACHE = ' Implicit caching only (explicit caching is not supported).'
@@ -236,6 +252,11 @@ def _grid(table, document):
     return [[occupied.get((y, x), '') for x in range(width)] for y in range(len(table))]
 
 
+DEEPSEEK_LEGACY = re.compile(
+    r'The legacy names ([a-z0-9.\-]+(?:(?:, | and )[a-z0-9.\-]+)*) are still accepted\b'
+    r'[^.]*(?:\.[0-9][^.]*)* billed at the Flash price\.')
+
+
 def _deepseek(document, checked_at):
     tables = [_grid(t, document) for t in document.tables]
     candidates = [t for t in tables if t and t[0][:3] == ['MODEL'] * 3]
@@ -262,6 +283,9 @@ def _deepseek(document, checked_at):
         prices[key] = [_price(c) for c in cells[3:]]
     if len(prices) != 6:
         raise ValueError('missing_peak_or_off_peak')
+    # Retired API names that the page says are now served and billed as Flash.
+    legacy = [name for match in DEEPSEEK_LEGACY.finditer(_clean(''.join(document.text)))
+              for name in re.split(r', | and ', match[1])]
     result = []
     for i, model in enumerate(data[0][3:]):
         version = versions[0][i]
@@ -275,6 +299,8 @@ def _deepseek(document, checked_at):
         row['off_peak_rates'] = {field: prices['OFF-PEAK', field][i] for field in fields.values()}
         row['model_version'] = version
         row['aliases'] = [version.lower()]
+        if i == 0:
+            row['legacy_aliases'] = legacy
         result.append(row)
     return result, {'model_count': len(result), 'skipped_count': 0}
 
@@ -368,7 +394,8 @@ def _hive(document, checked_at):
         rows[identifier][field] = rate
     if not rows:
         raise ValueError('missing_llm_pricing_section')
-    if any(row[f] is None for row in rows.values() for f in HIVE_UNITS.values()):
+    if any(row[f] is None for row in rows.values() for f in HIVE_UNITS.values()
+           if f != 'cache_read_cost_per_million' or row['model'] not in HIVE_NO_CACHE_RATE):
         raise ValueError('missing_hive_prices')
     return (list(rows.values()),
             {'model_count': len(rows) + len(unmapped), 'skipped_count': len(unmapped),
@@ -541,6 +568,22 @@ def _google_row(anchor, data, checked_at):
     return row
 
 
+def _google_coverage(rows):
+    """Add the IDs that share a published table, then count what is missing."""
+    published = {row['model']: row for row in rows}
+    extra = [dict(published[model], model=alias) for model, aliases in GOOGLE_SECTION_ALIASES.items()
+             if model in published for alias in aliases]
+    for model, successor in GOOGLE_ROUTED_MODELS.items():
+        if model not in published and successor in published:
+            row = dict(published[successor], model=model)
+            row['source'] += f'; retired ID, served and billed by Google as {successor}'
+            extra.append(row)
+    covered = set(published) | {row['model'] for row in extra}
+    missing = len(set(GOOGLE_MODEL_SECTIONS.values()) - covered)
+    rows = rows + extra
+    return rows, {'model_count': len(rows) + missing, 'skipped_count': missing}
+
+
 def _google(document, checked_at):
     if len(document.tables) != len(document.anchors):
         raise ValueError('incomplete_document')
@@ -556,8 +599,7 @@ def _google(document, checked_at):
         rows.append(_google_row(anchor, _grid(table, document), checked_at))
     if not rows:
         raise ValueError('no_supported_prices')
-    missing = len(GOOGLE_MODEL_SECTIONS) - len(rows)
-    return rows, {'model_count': len(rows) + missing, 'skipped_count': missing}
+    return _google_coverage(rows)
 
 
 MARKDOC_PRE = re.compile(r'<pre>(.*?)</pre>', re.S)
@@ -651,8 +693,7 @@ def _google_markdoc(text, checked_at):
         rows.append(_google_row(section, grid, checked_at))
     if not rows:
         raise ValueError('no_supported_prices')
-    missing = len(GOOGLE_MODEL_SECTIONS) - len(rows)
-    return rows, {'model_count': len(rows) + missing, 'skipped_count': missing}
+    return _google_coverage(rows)
 
 
 class _UpstageDocument(_Document):
@@ -733,7 +774,8 @@ def parse(name, payload, checked_at, deadline=None):
             raise ValueError('missing_markdoc_tables')
         return _google_markdoc(unescape(body.group(1)), checked_at)
     expires = time.monotonic() + 5
-    if name == 'google' and '&lt;table&gt;' in text and '<table' not in text.lower():
+    if name == 'google' and '&lt;table&gt;' in text:
+        # AI Studio's drawn tables carry no model anchors; its Markdown copy does.
         body = MARKDOC_PRE.search(text)
         if body is None:
             raise ValueError('missing_markdown_tables')
