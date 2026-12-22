@@ -224,9 +224,20 @@ class ExtraTests(unittest.TestCase):
         for tag in ('h4', 'h5'):
             with self.subTest(tag=tag):
                 rows, stats = p.parse('thehive',
-                                      hive_page(labels=('DeepSeek-V4.1-Flash-1017', 'DeployVLM'), tag=tag), 1000)
+                                      hive_page(labels=('DeepSeek-V4.1-Flash-1017', 'Unlisted-LLM'), tag=tag), 1000)
                 self.assertEqual([r['model'] for r in rows], ['deepseek-ai/deepseek-v4.1-flash-1017'])
-                self.assertEqual(stats, {'model_count': 2, 'skipped_count': 1, 'unmapped': ['DeployVLM']})
+                self.assertEqual(stats, {'model_count': 2, 'skipped_count': 1, 'unmapped': ['Unlisted-LLM']})
+
+    def test_hive_vision_model_without_a_cache_rate_keeps_it_unknown(self):
+        p = self.module()
+        vision = ('<h4>DeployVLM</h4><p>$1.25 / 1M Input Tokens</p><p>$4.50 / 1M Output Tokens</p>')
+        page = hive_page().replace('<h3>Content Safety</h3>', vision + '<h3>Content Safety</h3>')
+        rows, stats = p.parse('thehive', page, 1000)
+        self.assertEqual(rows[-1]['model'], 'hive/vision-language-model')
+        self.assertEqual([rows[-1][f] for f in p.RATE_FIELDS], ['1.25', '4.50', None, None])
+        self.assertEqual(stats['skipped_count'], 0)
+        with self.assertRaisesRegex(ValueError, 'missing_hive_prices'):
+            p.parse('thehive', page.replace('<p>$4.50 / 1M Output Tokens</p>', ''), 1000)
 
 
     def test_google_standard_text_rates_scheduled_change_and_tiers(self):
@@ -235,8 +246,9 @@ class ExtraTests(unittest.TestCase):
         checked = datetime(2026, 10, 26, tzinfo=timezone.utc).timestamp()
         rows, stats = p.parse('google', google_page(), checked)
         self.assertEqual([r['model'] for r in rows],
-                         ['gemini-4-argon', 'gemini-3.1-pro-preview', 'gemini-2.5-flash'])
-        self.assertEqual(stats, {'model_count': len(p.GOOGLE_MODEL_SECTIONS),
+                         ['gemini-4-argon', 'gemini-3.1-pro-preview', 'gemini-2.5-flash',
+                          'gemini-3.1-pro-preview-customtools'])
+        self.assertEqual(stats, {'model_count': len(p.GOOGLE_MODEL_SECTIONS) + 1,
                                  'skipped_count': len(p.GOOGLE_MODEL_SECTIONS) - 3})
         argon = rows[0]
         self.assertEqual([argon[f] for f in p.RATE_FIELDS], ['2.00', '10.00', '0.10', None])
@@ -261,6 +273,34 @@ class ExtraTests(unittest.TestCase):
             self.assertIn('not billed', row['source'])
             self.assertEqual(row['checked_at'], checked)
             self.assertIn('UTC', row['pricing_version'])
+
+    def test_google_retired_ids_use_the_successor_only_without_their_own_table(self):
+        p = self.module()
+        def section(model, rate):
+            return (model, [('Input price', rate), ('Output price', '$7.00'), ('Context caching price', '$0.10')])
+        rows, _ = p.parse('google', google_page([section('gemini-4-carbon', '$3.00'),
+                                                 section('gemini-3.8-flash', '$1.00')]), 1000)
+        prices = {row['model']: row for row in rows}
+        self.assertEqual(set(prices), {'gemini-4-carbon', 'gemini-3.8-flash', 'gemini-4-argon', 'gemini-2.5-pro'})
+        self.assertEqual(prices['gemini-4-argon']['input_cost_per_million'], '3.00')
+        self.assertEqual(prices['gemini-2.5-pro']['input_cost_per_million'], '1.00')
+        self.assertIn('billed by Google as gemini-4-carbon', prices['gemini-4-argon']['source'])
+        rows, _ = p.parse('google', google_page([section('gemini-4-carbon', '$3.00'),
+                                                 section('gemini-4-argon', '$2.00')]), 1000)
+        self.assertEqual([(r['model'], r['input_cost_per_million']) for r in rows],
+                         [('gemini-4-carbon', '3.00'), ('gemini-4-argon', '2.00')])
+
+    def test_deepseek_legacy_names_need_the_page_to_bill_them_as_flash(self):
+        p = self.module()
+        note = ('<p>(1) Use <code>deepseek-flash</code> as the model name. The legacy names <code>old-flash</code> and '
+                '<code>old-flash-vision</code> are still accepted, but the corresponding models have been retired, '
+                'their requests are served by the DeepSeek-V4.1-Flash-1017 model and billed at the Flash price.</p>')
+        rows, _ = p.parse('deepseek', deepseek_page() + note, 1000)
+        self.assertEqual(rows[0]['legacy_aliases'], ['old-flash', 'old-flash-vision'])
+        self.assertNotIn('legacy_aliases', rows[1])
+        for other in ('', note.replace('billed at the Flash price', 'billed at another price'),
+                      note.replace('are still accepted', 'are rejected')):
+            self.assertEqual(p.parse('deepseek', deepseek_page() + other, 1000)[0][0]['legacy_aliases'], [])
 
     def test_google_hydrogen_exact_published_section(self):
         p = self.module()

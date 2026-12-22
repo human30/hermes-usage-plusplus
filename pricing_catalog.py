@@ -266,6 +266,47 @@ def _row(name, model, checked_at, condition, threshold=None):
                 tier_threshold_tokens=threshold, **dict.fromkeys(RATE_FIELDS))
 
 
+# Media rates inside a context tier never change the text-token tariff.
+API_MEDIA_RATES = frozenset({'image', 'image_output', 'audio', 'audio_output', 'input_audio_cache',
+                             'image_token', 'internal_reasoning'})
+API_WINDOW_FIELDS = frozenset({'utc_start', 'utc_end', 'utc_days'})
+API_DAYS = ('monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday')
+
+
+def _peak_window(overrides):
+    """Highest published window of a complete time-of-day schedule, or None.
+
+    The listing's own base rate is whatever window is open at fetch time, so it
+    would change from one refresh to the next. As with DeepSeek's own table, the
+    peak window is the stable reference. A schedule that leaves any minute of
+    the week without complete rates is not guessed.
+    """
+    covered = {day: 0 for day in API_DAYS}
+    windows = []
+    for override in overrides:
+        if (not API_WINDOW_FIELDS & set(override)
+                or set(override) - (API_WINDOW_FIELDS | set(RATE_FIELDS.values()))
+                or not {'prompt', 'completion'} <= set(override)
+                or ('utc_start' in override) != ('utc_end' in override)):
+            return None
+        start, end = override.get('utc_start', 0), override.get('utc_end', 0)
+        days = override.get('utc_days', list(API_DAYS))
+        if (any(type(clock) is not int or not 0 <= clock <= 2359 or clock % 100 > 59 for clock in (start, end))
+                or not isinstance(days, list) or not days or len(set(map(str, days))) != len(days)
+                or set(map(str, days)) - set(API_DAYS)):
+            return None
+        minutes = ((end // 100 * 60 + end % 100) - (start // 100 * 60 + start % 100)) % 1440 or 1440
+        for day in days:
+            covered[day] += minutes
+        windows.append({key: _rate(override[key]) for key in RATE_FIELDS.values() if key in override})
+    if set(covered.values()) != {1440} or len({frozenset(window) for window in windows}) != 1:
+        return None
+    peak = {key: max(Decimal(window[key]) for window in windows) for key in windows[0]}
+    # One window must hold every peak rate; never combine rates of different windows.
+    return next((window for window in windows
+                 if all(Decimal(window[key]) == peak[key] for key in peak)), None)
+
+
 def _parse_api(name, payload, checked_at):
     document = _json(payload)
     if not isinstance(document, dict) or not isinstance(document.get('data'), list):
@@ -300,10 +341,12 @@ def _parse_api(name, payload, checked_at):
         if not isinstance(overrides, list):
             raise ValueError('invalid_overrides')
         thresholds, unsupported = [], False
-        for override in overrides:
-            if not isinstance(override, dict):
-                raise ValueError('invalid_override')
-            if (set(override) - (set(RATE_FIELDS.values()) | {'min_prompt_tokens', 'input_cache_write_1h'})
+        if any(not isinstance(override, dict) for override in overrides):
+            raise ValueError('invalid_override')
+        peak = _peak_window(overrides) if overrides else None
+        for override in overrides if peak is None else ():
+            if (set(override) - (set(RATE_FIELDS.values()) | API_MEDIA_RATES
+                                 | {'min_prompt_tokens', 'input_cache_write_1h'})
                     or type(override.get('min_prompt_tokens')) is not int or override['min_prompt_tokens'] <= 0):
                 unsupported = True
                 break
@@ -317,9 +360,11 @@ def _parse_api(name, payload, checked_at):
                      'default cache-write TTL only; tool/media/alternative TTL charges excluded')
         if threshold:
             condition += f'; base prompt tier below {threshold} tokens per request, never aggregate usage'
+        if peak is not None:
+            condition += '; PEAK window of a published time-of-day schedule, not actual hourly billed cost'
         row = _row(name, identifier, checked_at, condition, threshold)
         for field, key in RATE_FIELDS.items():
-            row[field] = _rate(pricing.get(key), 1000000)
+            row[field] = _rate((pricing if peak is None else peak).get(key), 1000000)
         row['request_cost'] = _rate(pricing.get('request'))
         if any(row[field] is not None for field in (*RATE_FIELDS, 'request_cost')):
             rows.append(row)
@@ -336,6 +381,7 @@ class _Document(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.deadline = deadline
         self.stack, self.text, self.openai, self.tables = [], [], [], []
+        self.openai_special = []
         self.heading = None
         self.heading_start = 0
         self.table = self.row = self.cell = None
@@ -356,6 +402,14 @@ class _Document(HTMLParser):
                 if 'Prices per 1M tokens.' not in recent:
                     raise ValueError('unverified_units')
                 self.openai.append(_json(attrs['props']))
+        if tag == 'astro-island' and attrs.get('component-export') == 'GroupedPricingTable':
+            ancestors = [a for _, a in self.stack]
+            if (any(a.get('id') == 'mainContent' for a in ancestors)
+                    and any(a.get('id') == 'content-switcher-specialized-pricing' for a in ancestors)
+                    and any(a.get('data-content-switcher-pane') == 'true' and a.get('data-value') == 'standard' for a in ancestors)):
+                if 'Prices per 1M tokens.' not in ' '.join(' '.join(self.text).split())[-1000:]:
+                    raise ValueError('unverified_units')
+                self.openai_special.append(_json(attrs['props']))
         if tag in ('h2', 'h3'):
             self.heading = attrs.get('id')
             self.heading_start = len(self.text)
@@ -415,6 +469,59 @@ def _doc_rate(value):
     return None if value in (None, '-') else _rate(value)
 
 
+OPENAI_SPECIAL_HEADINGS = ['Category', 'Model', 'Input', 'Output', 'Cached input', '30m write', '12h write']
+
+
+def _openai_label(label):
+    if isinstance(label, dict):
+        if set(label) != {'label', 'deprecated'} or type(_astro(label['deprecated'], 0)) is not bool:
+            raise ValueError('invalid_model_label')
+        label = _astro(label['label'], 0)
+    if not isinstance(label, str):
+        raise ValueError('invalid_model_label')
+    return label
+
+
+def _openai_special_rows(document, checked_at):
+    """Codex, ChatGPT and trusted-access models, published in a second table.
+
+    Its columns are named, and output comes before cached input there, unlike the
+    main table. Rows without an output rate (embedding, moderation) are not text
+    generation tariffs. Promotional rates are the ones the page has in force.
+    """
+    if not document.openai_special:
+        return [], 0
+    if len(document.openai_special) != 1:
+        raise ValueError('ambiguous_special_table')
+    props = document.openai_special[0]
+    if not isinstance(props, dict) or [_astro(h, 0) for h in _astro(props['headings'], 1)] != OPENAI_SPECIAL_HEADINGS:
+        raise ValueError('changed_special_columns')
+    rows, count = [], 0
+    for group in _astro(props['groups'], 1):
+        group = _astro(group, 0)
+        long_context = _astro(group['longContextPrices'], 0) if 'longContextPrices' in group else {}
+        for value in _astro(group['rows'], 1):
+            cells = [_astro(cell, 0) for cell in _astro(value, 1)]
+            if len(cells) != len(OPENAI_SPECIAL_HEADINGS) - 1:
+                raise ValueError('changed_columns')
+            count += 1
+            identifier = _openai_label(cells[0])
+            if not re.fullmatch(r'[a-z0-9][a-z0-9.\-]*', identifier):
+                raise ValueError('unknown_model_condition')
+            if cells[2] in (None, '-'):
+                continue
+            condition = ('OpenAI API standard USD/1M text tokens, specialized model table; '
+                         '30m cache writes when published; 12h writes/tools excluded; not a billed invoice')
+            if identifier in long_context:
+                condition += '; short-context rates, long-context requests cost more'
+            row = _row('openai', identifier, checked_at, condition)
+            row.update(input_cost_per_million=_doc_rate(cells[1]), output_cost_per_million=_doc_rate(cells[2]),
+                       cache_read_cost_per_million=_doc_rate(cells[3]),
+                       cache_write_cost_per_million=_doc_rate(cells[4]))
+            rows.append(row)
+    return rows, count
+
+
 def _parse_openai(document, checked_at):
     if len(document.openai) != 1:
         raise ValueError('missing_standard_table')
@@ -432,13 +539,7 @@ def _parse_openai(document, checked_at):
         if not isinstance(cells, list) or len(cells) not in (4, 5):
             raise ValueError('changed_columns')
         cells = [_astro(cell, 0) for cell in cells]
-        label = cells[0]
-        if isinstance(label, dict):
-            if set(label) != {'label', 'deprecated'} or type(_astro(label['deprecated'], 0)) is not bool:
-                raise ValueError('invalid_model_label')
-            label = _astro(label['label'], 0)
-        if not isinstance(label, str):
-            raise ValueError('invalid_model_label')
+        label = _openai_label(cells[0])
         match = re.fullmatch(r'([a-z0-9][a-z0-9.\-]*)(?: \(<([0-9]+)K context length\))?', label)
         if not match:
             raise ValueError('unknown_model_condition')
@@ -459,7 +560,14 @@ def _parse_openai(document, checked_at):
         if len(cells) == 5:
             row['cache_write_cost_per_million'] = _doc_rate(cells[3])
         rows.append(row)
-    return rows, {'model_count': len(values), 'skipped_count': 0}
+    special, special_count = _openai_special_rows(document, checked_at)
+    for row in special:
+        if row['model'] in seen:
+            raise ValueError('duplicate_model')
+        seen.add(row['model'])
+    rows.extend(special)
+    count = len(values) + special_count
+    return rows, {'model_count': count, 'skipped_count': count - len(rows)}
 
 
 # Explicit API-ID map verified against Anthropic's official models overview.
@@ -627,6 +735,25 @@ def _parse_meta(document, checked_at):
     return rows, {'model_count': len(rows), 'skipped_count': 0}
 
 
+# API IDs checked against Z.ai's chat-completion model enum and, for the 4.5 and
+# 4.6V generations, the request samples on their own guide pages. Other published
+# names are reported as unmapped; a lower-cased display name is not evidence.
+ZAI_IDS = {
+    'GLM-5.4': 'glm-5.4',
+    'GLM-5.3': 'glm-5.3',
+    'GLM-5.3-Flash': 'glm-5.3-flash',
+    'GLM-5.3-FlashX': 'glm-5.3-flashx',
+    'GLM-5.3-FlashX-Legal': 'glm-5.3-flashx-legal',
+    'GLM-5.2': 'glm-5.2',
+    'GLM-5.1': 'glm-5.1',
+    'GLM-5': 'glm-5',
+    'GLM-4.7': 'glm-4.7',
+    'GLM-4.6': 'glm-4.6',
+    'GLM-4.6V': 'glm-4.6v',
+    'GLM-4.5': 'glm-4.5',
+}
+
+
 def _parse_native_table(name, document, checked_at):
     """Small exact-ID contracts; adjacent model/tier tariffs are never borrowed."""
     if name == 'meta':
@@ -640,16 +767,19 @@ def _parse_native_table(name, document, checked_at):
             r'(?:^|[.!?]\s+)All prices are in ([A-Za-z]+)\.(?=\s|$)', paragraph)]
         if not currencies or set(currencies) != {'USD'}:
             raise ValueError('unverified_currency_or_units')
-    found = []
+    found, unmapped = [], set()
     for table in document.tables:
         cells = [[' '.join(c['text'].split()) for c in r] for r in table['rows']]
         if not cells or cells[0] != headers:
             continue
-        labels = {'GLM-5.3-Flash'} if name == 'zai' else {
+        labels = ZAI_IDS if name == 'zai' else {
             'step-5', 'step-5-preview', 'step-3.7-flash', 'step-3.5-flash',
             'step-3.5-flash-2603', 'step-1o-turbo-vision'}
         for r in cells[1:]:
-            if not r or r[0] not in labels:
+            if not r:
+                continue
+            if r[0] not in labels:
+                unmapped.add(r[0])
                 continue
             label = r[0]
             if len(r) != 5 or (name == 'stepfun' and r[1] != '1M tokens'):
@@ -662,9 +792,9 @@ def _parse_native_table(name, document, checked_at):
                 if ('Prices per 1M tokens.' not in intro or set(units) != {'1M tokens'}
                         or any(currency != 'USD' for currency in currencies)):
                     raise ValueError('unverified_currency_or_units')
-            found.append(('glm-5.3-flash' if name == 'zai' else label,
+            found.append((ZAI_IDS[label] if name == 'zai' else label,
                           [r[1],r[2],r[4]] if name == 'zai' else r[2:5]))
-    if not found or (name == 'zai' and len(found) != 1) or len({m for m, _ in found}) != len(found):
+    if not found or len({m for m, _ in found}) != len(found):
         raise ValueError('missing_or_ambiguous_native_table')
     rows = []
     for model, cells in found:
@@ -686,7 +816,8 @@ def _parse_native_table(name, document, checked_at):
             row['cache_write_cost_per_million'] = rates[0]
             row['source'] += '; cache writes included in cache-miss input price'
         rows.append(row)
-    return rows, {'model_count': len(rows), 'skipped_count': 0}
+    return rows, {'model_count': len(rows) + len(unmapped), 'skipped_count': len(unmapped),
+                  'unmapped': sorted(unmapped)[:16]}
 
 
 def _parse(name, payload, checked_at, deadline=None):
@@ -828,6 +959,7 @@ def _native_ids(row):
         version = row.get('model_version', '')
         if version:
             identifiers.add(version.lower())
+        identifiers.update(a for a in row.get('legacy_aliases', ()) if isinstance(a, str))
         if row['model'] == 'deepseek-flash' and _DEEPSEEK_V41_FLASH_RE.fullmatch(version):
             identifiers.add('deepseek-v4.1-flash')
     return identifiers

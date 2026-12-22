@@ -329,7 +329,7 @@ class CatalogTests(unittest.TestCase):
         with patch.object(p.time, 'time', return_value=checked):
             result = p.refresh_prices(self.home, sources={'google': google_page()})
         self.assertEqual(result['sources']['google']['status'], 'ok')
-        self.assertEqual(result['sources']['google']['count'], 3)
+        self.assertEqual(result['sources']['google']['count'], 4)
         for provider, name, rate in [('opencodex', 'aistudio/gemini-4-argon', '2.00'),
                                      ('opencodex', 'google-antigravity/gemini-3.1-pro-preview', '2.00'),
                                      ('antigravity-subscription-directsdk', 'gemini-4-argon', '2.00'),
@@ -379,7 +379,7 @@ class CatalogTests(unittest.TestCase):
         payloads = {
             'zai': '<p>All prices are in USD. Prices per 1M tokens.</p>' + table(
                 ['Model', 'Input', 'Cached Input', 'Cached Input Storage', 'Output'],
-                [['GLM-5.3-FlashX','$99','$98','Limited-time Free','$97'],
+                [['GLM-5.3-FlashY','$99','$98','Limited-time Free','$97'],
                  ['GLM-5.3-Flash','$2','$0.2','Limited-time Free','$5']]),
             'stepfun': table(['Model','Billing unit','Input (cache miss)','Input (cache hit)','Output'],
                 [['step-5-preview','1M tokens','$3','$0.3','$7']]) +
@@ -407,11 +407,41 @@ class CatalogTests(unittest.TestCase):
                 failed = p.refresh_prices(self.home, sources={source: broken})
                 self.assertEqual(failed['sources'][source]['status'], 'error')
                 self.assertEqual(p.lookup_price(self.home, 'custom', model_id).input_cost_per_million, Decimal(input_rate))
-        self.assertIsNone(p.lookup_price(self.home,'custom','glm-5.3-flashx'))
+        self.assertIsNone(p.lookup_price(self.home,'custom','glm-5.3-flashy'))
+        self.assertEqual(result['sources']['zai']['unmapped'], ['GLM-5.3-FlashY'])
         self.assertIsNotNone(p.lookup_price(self.home,'custom','step-5-preview-free'))
         self.assertIsNone(p.lookup_price(self.home,'custom','muse-spark-1.3'))
         self.assertIsNotNone(p.lookup_price(self.home,'custom','zai-org/glm-5.3-flash'))
         self.assertIsNotNone(p.lookup_price(self.home,'custom','stepfun/step-5-preview:free'))
+
+    def test_zai_reads_every_verified_model_from_each_table(self):
+        from test_pricing_extra import table
+        p = self.module()
+        headers = ['Model', 'Input', 'Cached Input', 'Cached Input Storage', 'Output']
+        labels = list(p.ZAI_IDS)
+        def section(heading, names, start):
+            return f'<h3 id="{heading}">Models</h3><p>Prices per 1M tokens.</p>' + table(headers, [
+                [name, f'${start + i}', '$0.2', 'Limited-time Free', f'${start + i}.5'] for i, name in enumerate(names)])
+        page = '<p>All prices are in USD.</p>' + section('latest', labels[:4], 1) + section('text', labels[4:], 5)
+        result = p.refresh_prices(self.home, sources={'zai': page})
+        self.assertEqual(result['sources']['zai']['count'], len(labels))
+        for rate, label in enumerate(labels, 1):
+            entry = p.lookup_price(self.home, 'zai', p.ZAI_IDS[label])
+            self.assertEqual((entry.input_cost_per_million, entry.output_cost_per_million),
+                             (Decimal(rate), Decimal(f'{rate}.5')))
+        duplicate = page + section('more', labels[:1], 9)
+        self.assertEqual(p.refresh_prices(self.home, sources={'zai': duplicate})['sources']['zai']['status'], 'error')
+
+    def test_deepseek_legacy_names_resolve_to_the_flash_reference(self):
+        from test_pricing_extra import deepseek_page
+        p = self.module()
+        note = ('<p>The legacy names old-flash and old-flash-vision are still accepted, but their requests are served '
+                'by the DeepSeek-V4.1-Flash-1017 model and billed at the Flash price.</p>')
+        p.refresh_prices(self.home, sources={'deepseek': deepseek_page() + note})
+        for provider in ('deepseek', 'custom'):
+            entry = p.lookup_price(self.home, provider, 'old-flash')
+            self.assertEqual((entry.model, entry.input_cost_per_million), ('deepseek-flash', Decimal(2)))
+        self.assertIsNone(p.lookup_price(self.home, 'deepseek', 'old-flash-audio'))
 
     def test_stepfun_collects_each_published_text_model_for_free_references(self):
         from test_pricing_extra import table
@@ -610,6 +640,46 @@ class CatalogTests(unittest.TestCase):
         self.assertIsNone(p.lookup_price(self.home, 'nous', 'vendor/unknown-tier'))
         self.assertEqual(result['sources']['nous']['skipped_count'], 2)
 
+    def test_media_rates_in_a_context_tier_do_not_drop_the_model(self):
+        p = self.module()
+        result = p.refresh_prices(self.home, sources={'openrouter': catalog([
+            model(prompt='0.000002', completion='0.000012', audio='0.000002', overrides=[
+                {'min_prompt_tokens': 200000, 'prompt': '0.000004', 'completion': '0.000018',
+                 'audio': '0.000004', 'input_audio_cache': '0.0000004', 'input_cache_read': '0.0000004'}])])})
+        entry = p.lookup_price(self.home, 'openrouter', 'vendor/exact-model')
+        self.assertEqual((entry.input_cost_per_million, entry.output_cost_per_million, entry.tier_threshold_tokens),
+                         (Decimal(2), Decimal(12), 200000))
+        self.assertEqual(result['sources']['openrouter']['skipped_count'], 0)
+
+    def test_complete_time_schedules_use_the_peak_window_and_partial_ones_are_skipped(self):
+        p = self.module()
+        week = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday']
+        def window(rate, start=None, end=None, days=None):
+            result = {'prompt': f'0.00000{rate}', 'completion': f'0.0000{rate}', 'input_cache_read': f'0.0000000{rate}'}
+            if start is not None:
+                result.update(utc_start=start, utc_end=end)
+            return dict(result, utc_days=days) if days else result
+        daily = [window(1, 1500, 100), window(2, 100, 1500)]
+        weekly = [window(1, days=['saturday', 'sunday']), window(1, 0, 130, week), window(3, 130, 1000, week),
+                  window(1, 1000, 0, week)]
+        mixed = [window(1, 1500, 100), dict(window(2, 100, 1500), input_cache_read='0')]
+        skipped = {'gap': [window(1, 1500, 100), window(2, 100, 1400)], 'overlap': daily + [window(1, 0, 100)],
+                   'missing-days': weekly[1:], 'bad-clock': [window(1, 1500, 160), window(2, 160, 1500)],
+                   'mixed-peak': mixed, 'unknown-day': [window(1, days=['someday'])],
+                   'with-tier': daily + [{'min_prompt_tokens': 200000, 'prompt': '0.000009'}]}
+        base = dict(prompt='0.000001', completion='0.00001', input_cache_read='0.00000001')
+        p.refresh_prices(self.home, sources={'nous': catalog(
+            [model(name='vendor/daily', **base, overrides=daily), model(name='vendor/weekly', **base, overrides=weekly)]
+            + [model(name='vendor/' + name, **base, overrides=value) for name, value in skipped.items()])})
+        for name, rate in (('daily', 2), ('weekly', 3)):
+            entry = p.lookup_price(self.home, 'nous', 'vendor/' + name)
+            self.assertEqual((entry.input_cost_per_million, entry.output_cost_per_million), (rate, rate * 10))
+            self.assertEqual(entry.cache_read_cost_per_million, Decimal(rate) / 100)
+            self.assertIn('PEAK', entry.source)
+        for name in skipped:
+            with self.subTest(schedule=name):
+                self.assertIsNone(p.lookup_price(self.home, 'nous', 'vendor/' + name))
+
     def test_exact_provider_and_model_isolation_without_guessing_native_fallbacks(self):
         p = self.module()
         p.refresh_prices(self.home, sources={'nous': catalog([model(name='openai/gpt-example', prompt='0', completion='0')])})
@@ -660,6 +730,44 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(context.tier_threshold_tokens, 272000)
         self.assertIn('base', context.source)
         self.assertIsNone(context.cache_write_cost_per_million)
+
+    def test_openai_specialized_table_adds_text_models_with_its_own_column_order(self):
+        from html import escape
+        p = self.module()
+        headings = ['Category', 'Model', 'Input', 'Output', 'Cached input', '30m write', '12h write']
+        def group(name, rows, long_context=None):
+            value = {'model': [0, name], 'rows': [1, [[1, [[0, cell] for cell in row]] for row in rows]]}
+            if long_context:
+                value['longContextPrices'] = [0, {long_context: [1, [[0, 9]]]}]
+            return [0, value]
+        def page(rows, pane='standard', columns=headings):
+            props = {'headings': [1, [[0, h] for h in columns]], 'groups': [1, [
+                group('Codex', rows, 'gpt-tiered'),
+                group('Embedding', [['text-embedding-example', 1, '-', '-', '-', '-']])]]}
+            special = ('<h2>Specialized models</h2><p>Prices per 1M tokens.</p>'
+                       '<div id="content-switcher-specialized-pricing">'
+                       f'<div data-content-switcher-pane="true" data-value="{pane}">'
+                       '<astro-island component-export="GroupedPricingTable" props="'
+                       f'{escape(json.dumps(props), quote=True)}"></astro-island></div></div></article>')
+            return openai_page([['gpt-example', 2, '.1', 10]]).decode().replace('</article>', special)
+        legacy = {'label': [0, 'gpt-codex'], 'deprecated': [0, True]}
+        rows = [[legacy, 2, 14, '.2', '-', '-'], ['gpt-tiered', 8, 40, '.4', 10, 20]]
+        result = p.refresh_prices(self.home, sources={'openai': page(rows)})
+        self.assertEqual((result['sources']['openai']['count'], result['sources']['openai']['skipped_count']), (3, 1))
+        codex = p.lookup_price(self.home, 'openai-codex', 'gpt-codex-high')
+        self.assertEqual((codex.input_cost_per_million, codex.output_cost_per_million, codex.cache_read_cost_per_million,
+                          codex.cache_write_cost_per_million), (Decimal(2), Decimal(14), Decimal('.2'), None))
+        tiered = p.lookup_price(self.home, 'openai', 'gpt-tiered')
+        self.assertEqual(tiered.cache_write_cost_per_million, Decimal(10))
+        self.assertIn('short-context', tiered.source)
+        self.assertIsNone(p.lookup_price(self.home, 'openai', 'text-embedding-example'))
+        for bad in (page(rows, columns=headings[:2] + ['Output', 'Input'] + headings[4:]),
+                    page(rows + [['gpt-example', 1, 2, 3, 4, 5]]), page([['gpt-codex', 2, 14, '.2']])):
+            with self.subTest():
+                self.assertEqual(p.refresh_prices(self.home, sources={'openai': bad})['sources']['openai']['status'], 'error')
+                self.assertIsNotNone(p.lookup_price(self.home, 'openai', 'gpt-codex'))
+        fast = p.refresh_prices(self.home, sources={'openai': page(rows, pane='fast')})
+        self.assertEqual(fast['sources']['openai']['count'], 1)
 
     def test_openai_changed_units_tier_component_or_column_shape_fail_closed(self):
         p = self.module()
