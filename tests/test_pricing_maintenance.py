@@ -80,6 +80,43 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(result['models'], 0)
         self.assertEqual(result['missing'], [])
 
+    def test_missing_home_is_not_created_or_reported_as_complete(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        p = self.module()
+        missing = self.home / 'mistyped'
+        output = StringIO()
+        with redirect_stdout(output), patch.object(p.pricing_catalog, 'refresh_prices') as refresh:
+            code = p.main(['--home', str(missing), '--json'])
+        refresh.assert_not_called()
+        self.assertEqual(code, 2)
+        self.assertFalse(json.loads(output.getvalue())[0]['complete'])
+        self.assertFalse(missing.exists())
+
+    def test_non_file_state_does_not_replace_the_previous_coverage_report(self):
+        p = self.module()
+        prior = p.report(self.home, refresh=False)
+        report = Path(prior['report_path'])
+        contents = report.read_bytes()
+        (self.home / 'state.db').mkdir()
+        results, code = p.run([self.home], refresh=False)
+        self.assertEqual(code, 2)
+        self.assertFalse(results[0]['complete'])
+        self.assertEqual(report.read_bytes(), contents)
+
+    @unittest.skipUnless(os.name == 'posix', 'symlink support required')
+    def test_state_database_symlink_must_point_to_an_existing_database(self):
+        p = self.module()
+        other = self.home / 'other'
+        other.mkdir()
+        link = self.home / 'state.db'
+        link.symlink_to(other / 'state.db')
+        self.assertEqual(p.run([self.home], refresh=False)[1], 2)
+        write_usage(other, [('nous', 'vendor/priced-model', 1)])
+        write_prices(self.home)
+        result = p.report(self.home, refresh=False)
+        self.assertEqual((result['models'], result['priced']), (1, 1))
+
     def test_refresh_flag_controls_network_entry_point(self):
         p = self.module()
         write_usage(self.home, [('nous', 'vendor/priced-model', 1)])
