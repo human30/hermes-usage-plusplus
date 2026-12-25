@@ -13,7 +13,10 @@ from typing import Any
 
 ANTIGRAVITY_ALIASES = {'antigravity-oauth', 'antigravity-pool', 'google-antigravity', 'agy-gw'}
 GOOGLE_ULTRA = 'google-ai-ultra'
-BACKGROUND_PROVIDERS = {'nous', 'openai-codex', 'anthropic', 'openrouter', 'opencode-go', 'antigravity-oauth'}
+# muse-code and opengateway come from their own Hermes plugins. Without the plugin the reading is None
+# and the page leaves the provider out. Neither reading costs a model call.
+BACKGROUND_PROVIDERS = {'nous', 'openai-codex', 'anthropic', 'openrouter', 'opencode-go', 'antigravity-oauth',
+                        'muse-code', 'opengateway'}
 SUPPORTED = BACKGROUND_PROVIDERS | {GOOGLE_ULTRA}
 
 

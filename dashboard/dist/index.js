@@ -259,13 +259,14 @@ function QueryStatus({ title, query }) {
 const providerNames = new Map([
   ['antigravity-oauth', 'Google Antigravity'], ['anthropic', 'Anthropic'], ['openai-codex', 'OpenAI Codex'],
   [googleUltra, 'Google AI Ultra'],
-  ['nous', 'Nous'], ['opencode-go', 'OpenCode Go'], ['openrouter', 'OpenRouter'], ['google', 'Google'], ['openai', 'OpenAI'], ['deepseek', 'DeepSeek']
+  ['nous', 'Nous'], ['opencode-go', 'OpenCode Go'], ['openrouter', 'OpenRouter'], ['google', 'Google'], ['openai', 'OpenAI'], ['deepseek', 'DeepSeek'],
+  ['muse-code', 'Muse Code'], ['opengateway', 'OpenGateway']
 ]);
 const quotaNames = new Map([
   ['Current session', 'Session'], ['Current week', 'Weekly'], ['Opus week', 'Opus weekly'],
   ['Sonnet week', 'Sonnet weekly'], ['API key quota', 'API key']
 ]);
-const creditNames = new Set(['Subscription credits', 'Top-up credits', 'Rollover', 'Total usable', 'Credits balance']);
+const creditNames = new Set(['Subscription credits', 'Top-up credits', 'Rollover', 'Total usable', 'Credits balance', 'Balance']);
 function resetMillis(value) {
   if (finite(value)) return new Date(value * 1000).getTime();
   // A period name, date alone or zone-less local time is not a reset instant.
@@ -277,6 +278,9 @@ function quotaRows(a) {
   const renewal = details.find(line => line.startsWith('Renews: '))?.slice(8);
   const rows = (Array.isArray(a.windows) ? a.windows : []).filter(Boolean).map(w => {
     const renews = a.provider === 'nous' && w.label === 'Subscription' && !w.reset_at;
+    // A prepaid balance measured against the amount its owner calls full. It never resets.
+    const balance = a.provider === 'opengateway' && String(w.label).match(/^Balance (-?\$[\d,]+\.\d\d) of \$[\d,]+\.\d\d$/);
+    if (balance) return { ...w, name: 'Balance', amount: balance[1], detail: w.label, at: NaN };
     const name = a.provider === googleUltra && w.label === 'Monthly allowance' ? 'Monthly (Hermes)' : quotaNames.get(w.label);
     return { ...w, name: name || String(w.label || 'Quota'),
       at: resetMillis(renews ? renewal : w.reset_at), renewal: renews };
@@ -284,8 +288,9 @@ function quotaRows(a) {
   // Hermes supplies balances as labelled details, even for accounts with no percentage windows.
   const notes = [];
   for (const line of details) {
-    const credit = line.match(/^([^:]+): ((?:USD )?\$?-?\d[\d,]*(?:\.\d+)?|unlimited)$/);
+    const credit = line.match(/^([^:]+): (-?(?:USD )?\$?-?\d[\d,]*(?:\.\d+)?|unlimited)(?: available)?$/);
     if (credit && creditNames.has(credit[1])) {
+      if (credit[1] === 'Balance' && rows.some(row => row.name === 'Balance')) continue;
       const renews = credit[1] === 'Subscription credits';
       rows.push({ name: credit[1], amount: credit[2] === 'unlimited' ? 'Unlimited' : credit[2],
         at: renews ? resetMillis(renewal) : NaN, renewal: renews });

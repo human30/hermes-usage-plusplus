@@ -84,6 +84,13 @@ Hermes의 Google AI Ultra에 로그인하면 **Quotas → Google AI Ultra → Mo
 
 Hermes에서 활성 로그인을 확인한 뒤 Google 제공자의 한도 조회 기능을 사용합니다. 이 기능을 지원하는 Hermes와 Google 플러그인이 필요합니다. Antigravity CLI 설치, Google 모델 선택, 이전 대화 기록은 필요하지 않습니다. 화면을 열거나 **Refresh**를 누르거나 월간 한도가 초기화될 때 조회합니다. 다른 제공자의 5분 주기 갱신 중에는 마지막 월간 조회 결과를 유지합니다.
 
+### Muse Code 한도와 OpenGateway 잔액
+
+두 항목은 각 Hermes 플러그인이 읽은 값을 표시합니다. 플러그인이 없거나 이전 버전이면 항목이 나타나지 않습니다. 조회에 모델 호출 비용은 들지 않습니다.
+
+- **Muse Code**: [hermes-muse-code](https://github.com/human30/hermes-muse-code)가 읽은 5시간·주간 한도의 잔여율과 초기화 시각을 표시합니다. 값은 Hermes에서 Muse가 답할 때 Meta가 함께 보내며, 같은 계정으로 로그인한 Muse Code CLI(1.4.13 이상)가 있으면 `muse usage`로도 조회합니다. 15분이 지난 값은 막대로 그리지 않고 측정 시각과 함께 글로 표시합니다.
+- **OpenGateway**: [hermes-opengateway](https://github.com/human30/hermes-opengateway)가 읽은 달러 잔액과 API 키의 지출 한도를 표시합니다. Hermes 1.1.0 이상이 필요합니다. 그 플러그인의 `full_balance_usd`를 정해 두면 잔액 옆에 막대가 함께 나타납니다.
+
 ## Google Antigravity 할당량
 
 Agent가 실행되는 기기에서 Google Antigravity CLI에 로그인한 상태로 `agy usage --json`을 실행할 수 있으면 Usage+가 해당 계정의 할당량을 조회합니다. Hermes에서 아직 모델을 사용하지 않은 경우에도 **Refresh**을 누르면 **Google Antigravity** 항목이 나타납니다. Gemini와 Claude·GPT의 5시간 한도와 주간 한도는 각각 표시합니다. 초기화 시각을 받지 못한 항목은 **Unknown**으로 남깁니다.
@@ -154,7 +161,7 @@ Get-ScheduledTaskInfo -TaskName Hermes_UsagePlus_Prices
 - 속도는 첫 토큰 대기까지 포함하며 순수 decode 속도가 아닙니다. 속도는 provider/model 전체 표본 기준이며 billing mode별 측정이 아닙니다. 제공자별 상세 행에서 각 제공자의 측정값을 확인할 수 있습니다.
 - 과거 캐시 0은 미보고일 수 있어 0%로 단정하지 않습니다. 과거 속도를 소급 생성하지 않습니다.
 - DeepSeek 원제공자 환산은 **PEAK 단가 기준 참고액**입니다. 사용 시간대·중국 공휴일을 소급 적용한 실제 청구액이 아닙니다. 날짜 없는 V4.1-Flash는 현재 공식 표의 같은 generation 참고 단가를 사용하며, 다른 날짜·generation 모델로 임의 치환하지 않습니다.
-- 계정 adapter: Nous, OpenAI Codex, Anthropic, OpenRouter, OpenCode Go, Google AI Ultra, Google Antigravity. 실제 가용성은 인증과 서비스 응답에 따라 다릅니다. 현재 선택된 credential 기준이며 모든 계정 pool을 합산하지 않습니다.
+- 계정 adapter: Nous, OpenAI Codex, Anthropic, OpenRouter, OpenCode Go, Muse Code, OpenGateway, Google AI Ultra, Google Antigravity. 실제 가용성은 인증과 서비스 응답에 따라 다릅니다. 현재 선택된 credential 기준이며 모든 계정 pool을 합산하지 않습니다.
 - Antigravity (`agy-gw`)는 로컬 pool 상태만 읽습니다. `gemini-5h`/`3p-5h`와 `gemini-weekly`/`3p-weekly` 등 명시된 버킷의 잔여량·reset을 각각 표시합니다. 모델별 쿼터를 5시간·주간 값으로 복제하지 않으며, 기간 정보가 없으면 **모델 쿼터 (기간 미확인)**로 표시합니다. 로컬 cache에 없는 기간별 한도를 얻기 위한 추가 네트워크 조회는 하지 않습니다.
 - Infron, Hive 등 검증된 balance adapter가 없는 서비스의 계정 한도는 표시하지 않습니다. 사용량 행 자체는 보존합니다. 공식 단가로 API 참고액만 계산하며 실제 청구액은 바꾸지 않습니다. 가격표·모델 대응·필수 cache 단가가 확인되지 않으면 환산 합계에서 제외합니다.
 
