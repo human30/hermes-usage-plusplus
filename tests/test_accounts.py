@@ -219,6 +219,25 @@ class AccountsTests(unittest.TestCase):
             self.assertEqual(accounts.fetch_one('nous')['status'], 'unavailable')
             nous._fetch_portal_account.assert_called_once_with(8, stored_token_only=True)
 
+    def test_plugin_providers_use_their_own_reading_and_hide_without_the_plugin(self):
+        from unittest.mock import Mock, patch
+        import accounts
+        now = datetime.now(timezone.utc)
+        shared = dict(fetched_at=now, plan=None, unavailable_reason=None, source='x')
+        window = lambda label, used: SimpleNamespace(label=label, used_percent=used, reset_at=None, scope='account', detail=None)
+        readings = {
+            'muse-code': SimpleNamespace(**shared, windows=(window('5-hour', 12.0), window('Weekly', 40.0)), details=()),
+            'opengateway': SimpleNamespace(**shared, windows=(), details=('Balance: $12.50 available',))}
+        facade = SimpleNamespace(fetch_account_usage=Mock(side_effect=lambda name, read_only: readings.get(name)))
+        with patch.dict(sys.modules, {'agent.account_usage': facade}):
+            muse, balance = (accounts.fetch_one(name) for name in ('muse-code', 'opengateway'))
+            self.assertEqual([(w['label'], w['remaining_percent']) for w in muse['windows']], [('5-hour', 88.0), ('Weekly', 60.0)])
+            self.assertEqual((balance['status'], balance['details']), ('ok', ['Balance: $12.50 available']))
+            readings.clear()
+            for name in ('muse-code', 'opengateway'):
+                self.assertIn(name, accounts.BACKGROUND_PROVIDERS)
+                self.assertEqual(accounts.fetch_one(name)['status'], 'unavailable')
+
     def test_model_resets_never_imply_period_or_full_unused_allowance(self):
         for hour in (1, 18):
             result = self.pool_view({'apiQuota': {

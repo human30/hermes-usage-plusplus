@@ -655,6 +655,47 @@ test('compact quota list keeps every window, credit and exact reset accessible o
   }
 });
 
+test('Muse Code windows and OpenGateway balances read naturally on both surfaces', async () => {
+  for (const desktop of [true, false]) {
+    const { clock } = quotaClock();
+    const data = accounts();
+    data.accounts = [
+      { provider: 'muse-code', status: 'ok', windows: [
+        { label: '5-hour', remaining_percent: 88, used_percent: 12, reset_at: '2030-03-01T02:00:00Z' },
+        { label: 'Weekly', remaining_percent: 60, used_percent: 40, reset_at: '2030-03-03T03:04:00Z' }
+      ], details: [] },
+      { provider: 'opengateway', status: 'ok', windows: [
+        { label: 'Balance $12.50 of $50.00', remaining_percent: 25, used_percent: 75, reset_at: null },
+        { label: 'Monthly key limit $40.00 of $50.00', remaining_percent: 80, used_percent: 20, reset_at: '2030-03-03T03:04:00Z' }
+      ], details: ['Balance: $12.50 available', 'Credit for deepseek/*: $5.00 left'] },
+      { provider: 'opengateway', status: 'ok', windows: [], details: ['Balance: -$0.50 available'] },
+      { provider: 'muse-code', status: 'ok', windows: [], details: ['Last measured 2030-02-28 09:00, may have changed since: Weekly 40% used'] }
+    ];
+    const fetcher = async path => path.includes('/summary') ? summary() : data;
+    const loader = desktop ? loadDesktop(fetcher, clock) : loadDashboard(fetcher, undefined, clock);
+    const ui = await mount(loader.Page, desktop);
+    try {
+      const panel = ui.container.querySelector('.usage-plus-quotas');
+      const cards = panel.querySelectorAll('article');
+      assert.equal(cards[0].querySelector('h3').textContent, 'Muse Code');
+      assert.match(cards[0].textContent, /5-hour.*88%.*Weekly.*60%/);
+      assert.equal(cards[1].querySelector('h3').textContent, 'OpenGateway');
+      const [balance, limit, extra] = cards[1].querySelectorAll('.usage-plus-window');
+      assert.match(balance.textContent, /^Balance.*\$12\.50.*—$/);
+      assert.equal(balance.querySelector('progress').value, 25);
+      assert.match(limit.textContent, /Monthly key limit \$40\.00 of \$50\.00.*80%/);
+      assert.equal(extra, undefined, 'the balance is listed once');
+      assert.match(cards[2].textContent, /Balance.*-\$0\.50.*—/);
+      assert.equal(cards[2].querySelector('progress'), null);
+      assert.equal(cards[3].querySelector('.usage-plus-window'), null, 'an old reading is never a meter');
+      assert.match(cards[3].textContent, /Last measured .* may have changed since/);
+      await click(ui, 'Details');
+      assert.match(balance.textContent, /75% used.*Balance \$12\.50 of \$50\.00/);
+      assert.match(cards[1].textContent, /Credit for deepseek/);
+    } finally { await ui.close(); }
+  }
+});
+
 test('one local countdown refreshes just accounts once on rollover and cleans up on both surfaces', async () => {
   for (const desktop of [true, false]) {
     const { clock, pending, advance } = quotaClock();
