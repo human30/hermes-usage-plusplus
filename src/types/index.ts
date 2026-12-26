@@ -84,6 +84,9 @@ export interface AccountWindow {
 
 export interface ProviderAccount {
   provider: string;
+  /** Set only when one provider reports several accounts. */
+  label?: string;
+  active?: boolean;
   status: 'ok' | 'unavailable' | 'unsupported' | 'error' | string;
   source: string | null;
   fetched_at: number | null;

@@ -554,6 +554,8 @@ export const getAccountsData = (): AccountsData => {
       },
       {
         provider: 'openai-codex',
+        label: 'work',
+        active: true,
         status: 'ok',
         source: 'OpenAI Developer Console',
         fetched_at: Math.floor(now / 1000) - 240,
@@ -573,6 +575,33 @@ export const getAccountsData = (): AccountsData => {
           'Monthly spending limit of $250.00'
         ],
         reason: null
+      },
+      {
+        provider: 'openai-codex',
+        label: 'personal',
+        active: false,
+        status: 'ok',
+        source: 'usage_api',
+        fetched_at: Math.floor(now / 1000) - 240,
+        plan: 'Plus',
+        windows: [
+          { label: 'Session', used_percent: 88, remaining_percent: 12, reset_at: resetIn5h, scope: 'account', detail: null },
+          { label: 'Weekly', used_percent: 35, remaining_percent: 65, reset_at: resetInWeekly, scope: 'account', detail: null }
+        ],
+        details: [],
+        reason: null
+      },
+      {
+        provider: 'openai-codex',
+        label: 'expired login',
+        active: false,
+        status: 'unavailable',
+        source: null,
+        fetched_at: null,
+        plan: null,
+        windows: [],
+        details: [],
+        reason: 'Could not verify sign-in or retrieve usage.'
       },
       {
         provider: 'openrouter',
@@ -602,7 +631,7 @@ export const getAccountsData = (): AccountsData => {
     ],
     warnings: [
       'Provider quotas may include activity outside Hermes.',
-      'Quotas use the active account for each provider.'
+      'Quotas use the active account for each provider. OpenAI Codex lists every signed-in account.'
     ]
   };
 };

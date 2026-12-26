@@ -20,7 +20,8 @@ BACKGROUND_PROVIDERS = {'nous', 'openai-codex', 'anthropic', 'openrouter', 'open
 SUPPORTED = BACKGROUND_PROVIDERS | {GOOGLE_ULTRA}
 
 
-def fetch_one(provider, *, home=None):
+def fetch_one(provider, *, home=None, deadline=None):
+    """One reading, or a list of labelled readings when the provider has several accounts."""
     if provider == GOOGLE_ULTRA:
         return _fetch_google_ultra()
     if provider in ANTIGRAVITY_ALIASES:
@@ -42,8 +43,101 @@ def fetch_one(provider, *, home=None):
         else:
             account = _fetch_portal_account(8, stored_token_only=True)
         return snapshot_view(provider, build_nous_credits_snapshot(account))
+    if provider == 'openai-codex':
+        accounts = _codex_accounts()
+        if len(accounts) > 1:
+            return _fetch_codex_accounts(accounts, deadline)
     from agent.account_usage import fetch_account_usage
     return snapshot_view(provider, fetch_account_usage(provider, read_only=True))
+
+
+def _codex_accounts():
+    """The distinct ChatGPT accounts in the pool, in pool order, each with its usable logins.
+
+    Reads the stored rows only. Hermes' load_pool() and select() can save, reorder or refresh
+    logins, and a Codex refresh token works once. An older Hermes without these helpers yields
+    nothing, which keeps the single reading.
+    """
+    try:
+        from agent.account_usage_cache import _identity_id_for
+        from agent.credential_pool import STATUS_DEAD, PooledCredential
+        from hermes_cli.auth import read_credential_pool
+        from hermes_cli.auth_codex import _codex_pool_route_base_url
+    except ImportError:
+        return []
+    entries = [PooledCredential.from_dict('openai-codex', row)
+               for row in read_credential_pool('openai-codex') if isinstance(row, dict)]
+    entries.sort(key=lambda entry: entry.priority or 0)
+    active = _next_codex_login(entries)
+    accounts = {}
+    for entry in entries:
+        # Account and user from the token. Labels can repeat or differ for one account.
+        identity = _identity_id_for('openai-codex', entry)
+        account = accounts.setdefault(identity, dict(label=None, active=False, logins=[]))
+        account['label'] = account['label'] or _login_label(entry.label, identity)
+        account['active'] = account['active'] or entry is active
+        if entry.runtime_api_key.strip() and entry.last_status != STATUS_DEAD:
+            account['logins'].append((entry.runtime_api_key.strip(), _codex_pool_route_base_url(entry.runtime_base_url)))
+    accounts = list(accounts.values())
+    names = set()
+    for position, account in enumerate(accounts, 1):
+        label = account['label'] or f'Account {position}'
+        # Two accounts may carry the same label. Keep them apart on the page.
+        account['label'] = label if label not in names else f'{label} ({position})'
+        names.add(account['label'])
+    return accounts
+
+
+def _next_codex_login(entries):
+    """The login a new chat would take, or None when that cannot be known without picking one."""
+    try:
+        from agent.credential_pool import get_pool_strategy
+        from agent.credential_pool_selection import eligible_pool_entries, pick_pool_entry
+    except ImportError:
+        return None
+    strategy = get_pool_strategy('openai-codex')
+    available = eligible_pool_entries(entries)
+    return pick_pool_entry(available, strategy) if available and strategy != 'random' else None
+
+
+def _login_label(label, identity):
+    """The label as typed, or None for one that would reveal an email, a token or an account ID."""
+    text = ' '.join(str(label or '').split())
+    if not text or safe_text(text) != text or any(part and part in text for part in identity.split(':')[1:]):
+        return None
+    return text[:60]
+
+
+def _fetch_codex_accounts(accounts, deadline=None):
+    """Read every account on its own, so that a slow or failed one never hides another."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+    import contextvars
+    from agent.account_usage import fetch_account_usage
+
+    def read(account):
+        view = unavailable('openai-codex')
+        for token, base_url in account['logins']:
+            # An explicit key with read_only makes Hermes report a rejected login instead of refreshing it.
+            view = snapshot_view('openai-codex', fetch_account_usage(
+                'openai-codex', base_url=base_url, api_key=token, read_only=True))
+            if view['status'] == 'ok':
+                break
+        return view
+
+    executor = ThreadPoolExecutor(max_workers=min(8, len(accounts)), thread_name_prefix='usage-codex')
+    futures = [executor.submit(contextvars.copy_context().run, read, account) for account in accounts]
+    wait(futures, timeout=None if deadline is None else max(0, deadline - time.monotonic()))
+    views = []
+    for account, future in zip(accounts, futures):
+        if not future.done():
+            view = unavailable('openai-codex', 'error', 'Provider request timed out.')
+        elif future.exception():
+            view = unavailable('openai-codex', 'error', 'Check your sign-in, connection and provider status.')
+        else:
+            view = future.result()
+        views.append(dict(view, label=account['label'], active=account['active']))
+    executor.shutdown(wait=False, cancel_futures=True)
+    return views
 
 
 def _fetch_google_ultra():
@@ -431,7 +525,9 @@ def collect_accounts(providers, *, home=None, fetch=None, budget=22) -> dict[str
     from concurrent.futures import ThreadPoolExecutor, wait
     import contextvars
     from functools import partial
-    fetch_func = fetch or (partial(fetch_one, home=home) if home is not None else fetch_one)
+    # Several accounts of one provider settle shortly before the whole budget ends, so that
+    # one slow account cannot take the finished ones down with it.
+    fetch_func = fetch or partial(fetch_one, home=home, deadline=time.monotonic() + budget - 1)
     normalized = {('antigravity-oauth' if str(p) in ANTIGRAVITY_ALIASES else str(p)) for p in providers if p}
     names = sorted(normalized, key=lambda n: (n not in SUPPORTED, n))[:64]
     executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix='usage-account')
@@ -449,9 +545,12 @@ def collect_accounts(providers, *, home=None, fetch=None, budget=22) -> dict[str
         result[futures[future]] = unavailable(futures[future], 'error', 'Provider request timed out.')
     executor.shutdown(wait=False, cancel_futures=True)
     # Production caller is a bounded one-shot process, which exits after serializing this result.
-    return dict(status='ok', fetched_at=time.time(), accounts=[result[n] for n in names],
+    accounts = []
+    for name in names:
+        accounts.extend(result[name] if isinstance(result[name], list) else [result[name]])
+    return dict(status='ok', fetched_at=time.time(), accounts=accounts,
                 warnings=['Provider quotas may include activity outside Hermes.',
-                          'Quotas use the active account for each provider.'])
+                          'Quotas use the active account for each provider. OpenAI Codex lists every signed-in account.'])
 
 
 def safe_text(value):

@@ -132,6 +132,8 @@ const usageCSS = `
 }
 .usage-plus .usage-plus-quota-head { border: 0; background: var(--up-soft); font-size: 11.5px; font-weight: 500; color: var(--up-muted); padding-block: 7px; }
 .usage-plus .usage-plus-account h3 { font-size: 13px; line-height: 24px; font-weight: 600; }
+.usage-plus .usage-plus-login { font-size: 12px; line-height: 1.4; color: var(--up-muted); padding-bottom: 4px; }
+.usage-plus .usage-plus-login b { font-weight: 500; color: var(--up-text); }
 .usage-plus .usage-plus-quota-line {
   display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr) max(96px, 25%);
   column-gap: 14px; align-items: center; word-break: keep-all;
@@ -379,7 +381,8 @@ function QuotaLine({ provider, row: live, now, expanded, saved }) {
 function AccountQuotas({ data, refresh }) {
   const [expanded, setExpanded] = React.useState(false);
   const accounts = React.useMemo(() => (Array.isArray(data?.accounts) ? data.accounts : [])
-    .filter(a => a?.status === 'ok').map(quotaRows), [data?.accounts]);
+    // One of several accounts stays listed when it fails, or it would look signed out.
+    .filter(a => a?.status === 'ok' || a?.label).map(quotaRows), [data?.accounts]);
   const saved = data?.saved || undefined;
   // Only a fresh answer may ask for another one when a window rolls over.
   const now = useQuotaClock(accounts, data?.fetched_at, saved ? null : refresh);
@@ -392,9 +395,11 @@ function AccountQuotas({ data, refresh }) {
       h('div', { className: 'usage-plus-quota-head' }, h('span', null, 'Provider'),
         h('div', { className: 'usage-plus-quota-line' }, h('span', null, 'Quota'), h('span', null, 'Remaining'), h('span', null, 'Resets in'))),
       accounts.map((a, i) => h('article', { key: a.provider + '-' + i, className: 'usage-plus-account' },
-        h('h3', null, a.name),
-        h('div', null, a.rows.length ? a.rows.map((row, j) =>
-          h(QuotaLine, { key: j, provider: a.name, row, now, expanded, saved })) :
+        h('div', null, h('h3', null, a.name),
+          a.label && h('p', { className: 'usage-plus-login' }, a.label,
+            a.active && h('b', { title: 'New chats use this account' }, ' · Active'))),
+        h('div', null, a.status !== 'ok' ? h('p', { className: 'usage-plus-unknown' }, 'Unavailable') : a.rows.length ? a.rows.map((row, j) =>
+          h(QuotaLine, { key: j, provider: a.label ? a.name + ' ' + a.label : a.name, row, now, expanded, saved })) :
           a.notes.map((note, j) => h('p', { key: j }, note))),
         expanded && h('div', { className: 'usage-plus-breakdown' },
           h('p', null, [a.plan, a.source, a.fetched_at && 'Updated ' + date(a.fetched_at), a.reason].filter(Boolean).join(' · ')),
@@ -623,7 +628,7 @@ function DesktopUsage({ ctx }) {
   return h(UsageView, { days, setDays, summary, accounts, refresh, refreshQuotas });
 }
 export default {
-  id: 'usage-plus', name: 'Usage+', version: '0.2.9', defaultEnabled: true,
+  id: 'usage-plus', name: 'Usage+', version: '0.2.10', defaultEnabled: true,
   register(ctx) {
     ctx.registerMany([
       { id: 'page', area: ROUTES_AREA, data: { path: '/usage-plus' }, render: () => h(UsageBoundary, null, h(DesktopUsage, { ctx })) },
