@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import sqlite3
+import stat
 import sys
 import tempfile
 import time
@@ -35,8 +36,15 @@ from usage_core import canonical_provider, provider_sql, price_usage  # noqa: E4
 def observed_models(home):
     """Read billable components per route. Only a genuinely empty DB implies no work."""
     database = Path(home) / 'state.db'
-    if not database.is_file():
+    try:
+        database.lstat()
+    except FileNotFoundError:
+        # An existing, newly created Hermes home may not have any usage yet.
         return []
+    # Follow valid symlinks, but never interpret a broken link, directory or
+    # other unreadable state path as proof of a successful zero-model audit.
+    if not stat.S_ISREG(database.stat().st_mode):
+        raise ValueError('invalid_state_database')
     con = sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True, timeout=0.5)
     try:
         con.row_factory = sqlite3.Row
@@ -140,7 +148,9 @@ def _write_report(home, report):
 
 def report(home, *, refresh=True, payloads=None):
     """Refresh (optional) and audit one home. Returns the persisted report."""
-    home = Path(home).resolve()
+    home = Path(home).resolve(strict=True)
+    if not home.is_dir():
+        raise NotADirectoryError(home)
     if refresh:
         pricing_catalog.refresh_prices(home, sources=payloads)
     snapshot = pricing_catalog.PriceSnapshot(home)
