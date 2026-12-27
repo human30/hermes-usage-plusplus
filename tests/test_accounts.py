@@ -238,6 +238,149 @@ class AccountsTests(unittest.TestCase):
                 self.assertIn(name, accounts.BACKGROUND_PROVIDERS)
                 self.assertEqual(accounts.fetch_one(name)['status'], 'unavailable')
 
+    def codex(self, rows, *, readings=None, strategy='fill_first', fetch=None):
+        """collect_accounts against a fake Hermes that offers only read-only helpers.
+
+        Any other name the adapter might reach for, such as load_pool, fails the import.
+        """
+        from contextlib import ExitStack
+        from types import ModuleType
+        from unittest.mock import patch
+        import copy
+        import accounts
+        calls = []
+
+        class Entry(SimpleNamespace):
+            @classmethod
+            def from_dict(cls, provider, row):
+                blank = dict(label='', priority=0, access_token='', last_status=None, base_url='https://codex.test', request_count=0)
+                return cls(**{**blank, **row})
+            runtime_api_key = property(lambda self: self.access_token or '')
+            runtime_base_url = property(lambda self: self.base_url)
+
+        def usage(provider, *, base_url=None, api_key=None, read_only=False):
+            calls.append((provider, base_url, api_key, read_only))
+            if fetch:
+                return fetch(api_key)
+            used = (readings or {}).get(api_key)
+            if isinstance(used, Exception):
+                raise used
+            return used if used is None else SimpleNamespace(
+                source='usage_api', fetched_at=datetime.now(timezone.utc), plan='Plus', unavailable_reason=None,
+                raw={'email': 'raw@example.test'}, identity='codex:acct-raw:user-raw', details=(),
+                windows=(SimpleNamespace(label='Weekly', used_percent=used, reset_at=None, scope='account', detail=None),))
+
+        def module(name, **values):
+            result = ModuleType(name)
+            vars(result).update(values)
+            return result
+
+        stored = copy.deepcopy(rows)
+        fakes = [
+            module('agent', __path__=[]), module('hermes_cli', __path__=[]),
+            module('agent.account_usage', fetch_account_usage=usage),
+            # Fixture tokens read "account/user/serial", as the real ones carry both claims.
+            module('agent.account_usage_cache', _identity_id_for=lambda provider, entry:
+                   'codex:' + ':'.join(entry.access_token.split('/')[:2]) if entry.access_token else 'entry:' + entry.id),
+            module('agent.credential_pool', STATUS_DEAD='dead', PooledCredential=Entry,
+                   get_pool_strategy=lambda provider: strategy),
+            module('agent.credential_pool_selection',
+                   eligible_pool_entries=lambda entries: [e for e in entries if e.access_token and not e.last_status],
+                   pick_pool_entry=lambda entries, name: min(entries, key=lambda e: e.request_count) if name == 'least_used' else entries[0]),
+            module('hermes_cli.auth', read_credential_pool=lambda provider: rows),
+            module('hermes_cli.auth_codex', _codex_pool_route_base_url=lambda url: url),
+        ]
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(sys.modules, {fake.__name__: fake for fake in fakes}))
+            out = accounts.collect_accounts(['openai-codex'], budget=2)
+        self.assertEqual(rows, stored, 'stored logins are never changed')
+        self.assertTrue(all(call[3] for call in calls), 'every read is read-only')
+        return out['accounts'], calls
+
+    def test_each_codex_account_reports_its_own_quota_once(self):
+        rows = [
+            {'id': 'c', 'label': 'second-again', 'priority': 2, 'access_token': 'acct-b/user-1/2'},
+            {'id': 'a', 'label': 'first', 'priority': 0, 'access_token': 'acct-a/user-1/1'},
+            {'id': 'b', 'label': 'second', 'priority': 1, 'access_token': 'acct-b/user-1/1', 'base_url': 'https://gateway.test'},
+            # Same workspace, other member: a separate allowance.
+            {'id': 'd', 'label': 'first', 'priority': 3, 'access_token': 'acct-a/user-2/1'},
+        ]
+        found, calls = self.codex(rows, readings={
+            'acct-a/user-1/1': 10.0, 'acct-b/user-1/1': 20.0, 'acct-b/user-1/2': 99.0, 'acct-a/user-2/1': 40.0})
+        self.assertEqual([(a['label'], a['active'], a['status'], a['windows'][0]['remaining_percent']) for a in found],
+                         [('first', True, 'ok', 90.0), ('second', False, 'ok', 80.0), ('first (3)', False, 'ok', 60.0)])
+        self.assertEqual({a['provider'] for a in found}, {'openai-codex'})
+        self.assertEqual(sorted(call[1:3] for call in calls), [
+            ('https://codex.test', 'acct-a/user-1/1'), ('https://codex.test', 'acct-a/user-2/1'),
+            ('https://gateway.test', 'acct-b/user-1/1')])
+        self.assertNotRegex(str(found), r'acct-|user-|raw@')
+
+    def test_a_failing_codex_account_is_listed_without_hiding_or_borrowing_others(self):
+        rows = [{'id': 'a', 'label': 'expired', 'priority': 0, 'access_token': 'acct-a/user-1/1'},
+                {'id': 'b', 'label': 'working', 'priority': 1, 'access_token': 'acct-b/user-1/1'},
+                {'id': 'c', 'label': 'signed out', 'priority': 2, 'access_token': 'acct-c/user-1/1', 'last_status': 'dead'},
+                {'id': 'd', 'label': 'empty', 'priority': 3},
+                {'id': 'e', 'label': 'broken', 'priority': 4, 'access_token': 'acct-e/user-1/1'}]
+        found, calls = self.codex(rows, readings={
+            'acct-b/user-1/1': 30.0, 'acct-e/user-1/1': RuntimeError('SECRET acct-e')})
+        self.assertEqual([(a['label'], a['status'], len(a['windows'])) for a in found], [
+            ('expired', 'unavailable', 0), ('working', 'ok', 1), ('signed out', 'unavailable', 0),
+            ('empty', 'unavailable', 0), ('broken', 'error', 0)])
+        self.assertEqual(found[1]['windows'][0]['remaining_percent'], 70.0)
+        self.assertNotIn('acct-c/user-1/1', [call[2] for call in calls], 'a dead login is not tried')
+        self.assertNotRegex(str(found), 'SECRET|acct-')
+
+    def test_a_second_login_of_the_same_account_stands_in_for_an_expired_one(self):
+        rows = [{'id': 'a', 'label': 'one', 'priority': 0, 'access_token': 'acct-a/user-1/old'},
+                {'id': 'b', 'label': 'one', 'priority': 1, 'access_token': 'acct-a/user-1/new'},
+                {'id': 'c', 'label': 'two', 'priority': 2, 'access_token': 'acct-b/user-1/1'}]
+        found, _ = self.codex(rows, readings={'acct-a/user-1/new': 5.0, 'acct-b/user-1/1': 50.0})
+        self.assertEqual([(a['label'], a['windows'][0]['remaining_percent']) for a in found], [('one', 95.0), ('two', 50.0)])
+
+    def test_a_slow_codex_account_times_out_alone(self):
+        import threading
+        release = threading.Event()
+        self.addCleanup(release.set)
+        now = datetime.now(timezone.utc)
+
+        def fetch(token):
+            if token.startswith('acct-a'):
+                release.wait(10)
+            return SimpleNamespace(source='usage_api', fetched_at=now, plan=None, unavailable_reason=None,
+                                   windows=(), details=('Credits balance: $1.00',))
+        found, _ = self.codex([{'id': 'a', 'label': 'slow', 'access_token': 'acct-a/user-1/1'},
+                               {'id': 'b', 'label': 'fast', 'access_token': 'acct-b/user-1/1'}], fetch=fetch)
+        self.assertEqual([(a['label'], a['status']) for a in found], [('slow', 'error'), ('fast', 'ok')])
+        self.assertIn('timed out', found[0]['reason'])
+
+    def test_one_codex_account_keeps_the_unlabelled_reading(self):
+        one = {'id': 'a', 'label': 'one', 'access_token': 'acct-a/user-1/1'}
+        for rows in ([], [one], [one, {**one, 'id': 'b', 'label': 'other', 'access_token': 'acct-a/user-1/2'}]):
+            with self.subTest(logins=len(rows)):
+                found, calls = self.codex(rows, readings={None: 25.0})
+                self.assertEqual(calls, [('openai-codex', None, None, True)])
+                self.assertEqual(len(found), 1)
+                self.assertEqual(found[0]['windows'][0]['remaining_percent'], 75.0)
+                self.assertNotIn('label', found[0])
+                self.assertNotIn('active', found[0])
+
+    def test_codex_labels_never_reveal_an_email_token_or_account_id(self):
+        labels = ['me@example.test', 'eyJhbGciOi.abc', 'acct-2', 'for user-3 only', '', '  my   team  ']
+        rows = [{'id': str(i), 'label': label, 'priority': i, 'access_token': f'acct-{i}/user-{i}/1'}
+                for i, label in enumerate(labels)]
+        found, _ = self.codex(rows)
+        self.assertEqual([a['label'] for a in found],
+                         ['Account 1', 'Account 2', 'Account 3', 'Account 4', 'Account 5', 'my team'])
+
+    def test_the_active_codex_account_follows_the_pool_strategy(self):
+        rows = [{'id': 'a', 'label': 'cooling', 'priority': 0, 'access_token': 'acct-a/u/1', 'last_status': 'exhausted'},
+                {'id': 'b', 'label': 'next', 'priority': 1, 'access_token': 'acct-b/u/1', 'request_count': 9},
+                {'id': 'c', 'label': 'idle', 'priority': 2, 'access_token': 'acct-c/u/1'}]
+        for strategy, expected in (('fill_first', ['next']), ('round_robin', ['next']), ('least_used', ['idle']), ('random', [])):
+            with self.subTest(strategy=strategy):
+                found, _ = self.codex(rows, strategy=strategy)
+                self.assertEqual([a['label'] for a in found if a['active']], expected)
+
     def test_model_resets_never_imply_period_or_full_unused_allowance(self):
         for hour in (1, 18):
             result = self.pool_view({'apiQuota': {

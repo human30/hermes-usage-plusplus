@@ -306,6 +306,15 @@ class SavedStateTests(unittest.TestCase):
                              [{'provider': 'nous', 'status': 'ok', 'windows': [], 'details': ['Rollover: 5']}])
             self.assertNotRegex(self.file('accounts').read_text(), 'google-ai-ultra|Monthly|hidden|private')
 
+    def test_saved_accounts_of_one_provider_keep_their_labels(self):
+        row = {'provider': 'openai-codex', 'status': 'ok', 'windows': [], 'details': []}
+        answer = {'status': 'ok', 'fetched_at': time.time(), 'warnings': [], 'accounts': [
+            {**row, 'label': 'first', 'active': True, 'identity': 'hidden'}, {**row, 'label': 'second', 'active': False}]}
+        self.fetch(answer, 'accounts', background=True)
+        self.assertEqual([(a['label'], a['active']) for a in self.saved('accounts')['accounts']],
+                         [('first', True), ('second', False)])
+        self.assertNotIn('hidden', self.file('accounts').read_text())
+
     def test_a_failed_refresh_keeps_the_last_good_file_and_its_time(self):
         good = self.usage(fetched_at=time.time() - 500)
         self.fetch(good)

@@ -696,6 +696,32 @@ test('Muse Code windows and OpenGateway balances read naturally on both surfaces
   }
 });
 
+test('several accounts of one provider stay apart and a failed one stays listed on both surfaces', async () => {
+  for (const desktop of [true, false]) {
+    const data = accounts();
+    const row = { provider: 'openai-codex', status: 'ok', plan: 'Plus', details: [] };
+    data.accounts = [
+      { ...row, label: 'first', active: true, windows: [{ label: 'Weekly', remaining_percent: 80, used_percent: 20 }] },
+      { ...row, label: '<b>second</b>', active: false, windows: [{ label: 'Weekly', remaining_percent: 30, used_percent: 70 }] },
+      { ...row, label: 'third', active: false, status: 'unavailable', windows: [], reason: 'Sign-in check failed' },
+      { ...row, status: 'unavailable', windows: [], reason: 'hidden-single' }
+    ];
+    const fetcher = async path => path.includes('/summary') ? summary() : data;
+    const ui = await mount((desktop ? loadDesktop(fetcher) : loadDashboard(fetcher)).Page, desktop);
+    try {
+      const cards = [...ui.container.querySelectorAll('.usage-plus-account')];
+      assert.deepEqual(cards.map(c => c.querySelector('h3').textContent), Array(3).fill('OpenAI Codex'));
+      assert.deepEqual(cards.map(c => c.querySelector('.usage-plus-login').textContent), ['first · Active', '<b>second</b>', 'third']);
+      assert.deepEqual(cards.map(c => c.querySelector('progress')?.value), [80, 30, undefined]);
+      assert.equal(cards[1].querySelector('progress').getAttribute('aria-label'), 'OpenAI Codex <b>second</b> Weekly remaining');
+      assert.match(cards[2].textContent, /Unavailable$/);
+      await click(ui, 'Details');
+      assert.match(cards[2].textContent, /Sign-in check failed/);
+      assert.doesNotMatch(text(ui), /hidden-single/);
+    } finally { await ui.close(); }
+  }
+});
+
 test('one local countdown refreshes just accounts once on rollover and cleans up on both surfaces', async () => {
   for (const desktop of [true, false]) {
     const { clock, pending, advance } = quotaClock();

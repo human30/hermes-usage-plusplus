@@ -18,7 +18,7 @@ Desktop과 웹 Dashboard의 Usage+ 화면은 영어로 표시합니다. 날짜�
 - 실제 청구액, Hermes 기록의 추정 비용, 최신 공식 단가의 **API 환산 참고액**을 분리
 - **Quotas**에서 제공자별 한도와 잔여량, 초기화까지 남은 시간을 한 줄씩 확인합니다. 막대는 남은 비율을 나타냅니다. **Details**를 펼치면 정확한 현지 초기화 시각, 사용률, 범위, 출처와 수집 시각을 볼 수 있습니다.
 - 남은 시간은 화면에서 계산하며 마지막 1분은 초 단위로 표시합니다. 초기화 시각이 되면 계정 정보만 다시 조회합니다. 기한이 지난 값은 **Updating**, 잔여량이나 시각이 없으면 **Unknown**, 별도 초기화 일정이 없는 잔액은 **—**로 표시합니다. 한도 주기로 초기화 시각을 추정하지 않습니다.
-- 조회 불가·미지원·실패 계정은 숨기고, 표시할 계정이 없으면 해당 영역도 숨김
+- 조회 불가·미지원·실패 계정은 숨기고, 표시할 계정이 없으면 해당 영역도 숨김. 한 제공자에 계정이 여럿이면 실패한 계정도 **Unavailable**로 표시
 - 경유 제공자/결제 방식 미확인 또는 단가 누락 시, 식별된 모델 원제공자의 공식 API 단가로 참고 환산
 - 가격 출처 열·링크·버전 문구를 화면에서 제거하고, 검증용 출처·단가 metadata는 backend에 보존
 - 공식 가격 자동 수집과 source별 정상 확인 시각, 갱신 오류, 가격 적용 범위
@@ -161,7 +161,8 @@ Get-ScheduledTaskInfo -TaskName Hermes_UsagePlus_Prices
 - 속도는 첫 토큰 대기까지 포함하며 순수 decode 속도가 아닙니다. 속도는 provider/model 전체 표본 기준이며 billing mode별 측정이 아닙니다. 제공자별 상세 행에서 각 제공자의 측정값을 확인할 수 있습니다.
 - 과거 캐시 0은 미보고일 수 있어 0%로 단정하지 않습니다. 과거 속도를 소급 생성하지 않습니다.
 - DeepSeek 원제공자 환산은 **PEAK 단가 기준 참고액**입니다. 사용 시간대·중국 공휴일을 소급 적용한 실제 청구액이 아닙니다. 날짜 없는 V4.1-Flash는 현재 공식 표의 같은 generation 참고 단가를 사용하며, 다른 날짜·generation 모델로 임의 치환하지 않습니다.
-- 계정 adapter: Nous, OpenAI Codex, Anthropic, OpenRouter, OpenCode Go, Muse Code, OpenGateway, Google AI Ultra, Google Antigravity. 실제 가용성은 인증과 서비스 응답에 따라 다릅니다. 현재 선택된 credential 기준이며 모든 계정 pool을 합산하지 않습니다.
+- 계정 adapter: Nous, OpenAI Codex, Anthropic, OpenRouter, OpenCode Go, Muse Code, OpenGateway, Google AI Ultra, Google Antigravity. 실제 가용성은 인증과 서비스 응답에 따라 다릅니다. 현재 선택된 credential 기준이며, OpenAI Codex만 예외로 pool에 있는 ChatGPT 계정을 모두 표시합니다. 어느 쪽도 계정끼리 한도를 합산하지 않습니다.
+- **OpenAI Codex 다중 계정**: pool에 서로 다른 계정이 둘 이상이면 계정마다 한 항목씩 credential 라벨과 함께 표시합니다. 같은 계정·사용자로 여러 번 로그인했다면 한 번만 표시합니다. **Active**는 새 대화가 사용할 계정이며, 선택 방식이 `random`이거나 Hermes가 1.0.5보다 오래되어 미리 알 수 없으면 표시하지 않습니다. 로그인이 만료되었거나 조회에 실패한 계정은 **Unavailable**로 남고 다른 계정에는 영향을 주지 않습니다. 여러 계정을 조회할 때는 저장된 access token을 읽기만 하며 갱신·선택·순서 변경을 하지 않습니다. 만료된 로그인은 Hermes가 그 계정을 다시 사용하거나 다시 로그인하면 표시됩니다. 라벨이 이메일이나 계정 ID이면 `Account 1`처럼 번호로 표시합니다. Hermes 1.0.4 이상에서 지원하며, 계정이 하나이거나 필요한 기능이 없는 버전이면 기존처럼 한 항목만 표시합니다.
 - Antigravity (`agy-gw`)는 로컬 pool 상태만 읽습니다. `gemini-5h`/`3p-5h`와 `gemini-weekly`/`3p-weekly` 등 명시된 버킷의 잔여량·reset을 각각 표시합니다. 모델별 쿼터를 5시간·주간 값으로 복제하지 않으며, 기간 정보가 없으면 **모델 쿼터 (기간 미확인)**로 표시합니다. 로컬 cache에 없는 기간별 한도를 얻기 위한 추가 네트워크 조회는 하지 않습니다.
 - Infron, Hive 등 검증된 balance adapter가 없는 서비스의 계정 한도는 표시하지 않습니다. 사용량 행 자체는 보존합니다. 공식 단가로 API 참고액만 계산하며 실제 청구액은 바꾸지 않습니다. 가격표·모델 대응·필수 cache 단가가 확인되지 않으면 환산 합계에서 제외합니다.
 

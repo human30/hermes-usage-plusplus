@@ -27,7 +27,7 @@ _MODEL_FIELDS = ('model', 'model_key', 'provider', 'billing_mode', 'billing_mode
                  'actual_cost_usd', 'estimated_cost_usd', 'api_value_usd', 'api_value_partial',
                  'pricing_basis', 'pricing_provider', 'pricing_model',
                  'avg_tps', 'avg_latency_s', 'timing_samples', 'timing_scope')
-_ACCOUNT_FIELDS = ('provider', 'status', 'source', 'fetched_at', 'plan', 'windows', 'details', 'reason')
+_ACCOUNT_FIELDS = ('provider', 'label', 'active', 'status', 'source', 'fetched_at', 'plan', 'windows', 'details', 'reason')
 _SOURCE_FIELDS = ('status', 'count', 'checked_at', 'stale')
 
 
