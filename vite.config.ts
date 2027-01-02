@@ -6,7 +6,8 @@ import tailwindcss from '@tailwindcss/vite';
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
-    host: '0.0.0.0',
+    // This computer only. Use `bun run dev --host 0.0.0.0` to open it to the network.
+    host: '127.0.0.1',
     port: 3000,
   },
 });

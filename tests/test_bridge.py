@@ -324,6 +324,59 @@ class SavedStateTests(unittest.TestCase):
             self.assertEqual(self.file().read_bytes(), before)
         self.assertEqual(self.saved()['fetched_at'], good['fetched_at'])
 
+    def test_a_slow_poll_never_replaces_the_result_of_a_later_manual_refresh(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        from unittest.mock import patch
+        started, release = threading.Event(), threading.Event()
+        names = iter(('slow', 'next'))
+        def load(command, **kwargs):
+            name = next(names) if '--background' in command else 'manual'
+            if name == 'slow':
+                started.set()
+                self.assertTrue(release.wait(5))
+            return {'status': 'ok', 'fetched_at': time.time(), 'accounts': [{'provider': name, 'status': 'ok'}]}
+        def shown(result):
+            return result['accounts'][0]['provider']
+        fetch = self.bridge.fetch_snapshot
+        with patch.object(self.bridge, 'run_child', side_effect=load), ThreadPoolExecutor(max_workers=1) as pool:
+            slow = pool.submit(fetch, 'accounts', background=True)
+            try:
+                self.assertTrue(started.wait(5))
+                self.assertEqual(shown(fetch('accounts', refresh=True)), 'manual')
+                self.assertEqual(shown(fetch('accounts', saved=True)), 'manual')
+            finally:
+                release.set()
+            self.assertEqual(shown(slow.result(5)), 'slow')
+            self.assertEqual(shown(fetch('accounts', saved=True)), 'manual')
+            # The slow answer was not cached either, so the next poll reads again.
+            self.assertEqual(shown(fetch('accounts', background=True)), 'next')
+            self.assertEqual(shown(fetch('accounts', background=True)), 'next')
+            self.assertEqual(shown(fetch('accounts', saved=True)), 'next')
+        self.assertEqual(self.bridge.CACHE._busy, {})
+
+    def test_a_poll_after_a_manual_refresh_does_not_join_an_older_read(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        cache = self.bridge.SnapshotCache()
+        started, release = threading.Event(), threading.Event()
+        def old():
+            started.set()
+            self.assertTrue(release.wait(5))
+            return {'status': 'ok', 'n': 'old'}
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(cache.get, 'key', old)
+            try:
+                self.assertTrue(started.wait(5))
+                cache.discard('key')
+                self.assertEqual(cache.get('key', lambda: {'status': 'ok', 'n': 'new'})['n'], 'new')
+                self.assertEqual(len(cache._busy), 1)
+            finally:
+                release.set()
+            self.assertEqual(first.result(5)['n'], 'old')
+        self.assertEqual(cache.get('key', lambda: self.fail('must be cached'))['n'], 'new')
+        self.assertEqual(cache._busy, {})
+
     def test_damaged_old_or_foreign_files_are_ignored_and_replaced(self):
         import json
         from unittest.mock import patch

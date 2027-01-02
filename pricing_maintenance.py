@@ -181,7 +181,7 @@ def report(home, *, refresh=True, payloads=None):
 
 
 def discover_homes():
-    """Default home plus every profile that has this plugin installed."""
+    """The default home and every profile, each only if this plugin is installed there."""
     base = Path(os.environ.get('HERMES_HOME') or (Path.home() / '.hermes'))
     homes = [base] if (base / 'plugins' / 'usage-plus').is_dir() else []
     profiles = base / 'profiles'
@@ -219,7 +219,7 @@ def main(argv=None):
     parser.add_argument('--home', type=Path, action='append', default=[],
                         help='Hermes home to refresh and audit (repeatable)')
     parser.add_argument('--all-homes', action='store_true',
-                        help='default home plus every profile with this plugin installed')
+                        help='the default home and every profile, each only if this plugin is installed there')
     parser.add_argument('--no-refresh', action='store_true', help='audit the cached catalog only')
     parser.add_argument('--json', action='store_true', help='print the full report as JSON')
     args = parser.parse_args(argv)

@@ -101,13 +101,16 @@ def accounts(home, *, background=False):
     return collect_accounts(providers, home=home)
 
 
-def main():
+def parse_args():
     parser=argparse.ArgumentParser()
     parser.add_argument('kind',choices=['summary','accounts','prices','pricing-status'])
     parser.add_argument('--home',type=Path)
     parser.add_argument('--days',type=int,default=30)
     parser.add_argument('--background', action='store_true')
-    args=parser.parse_args()
+    return parser.parse_args()
+
+
+def main(args):
     home = args.home
     if home is None:
         from hermes_constants import get_hermes_home
@@ -129,22 +132,34 @@ def main():
         refresh_prices(home)
     current=status(home)
     current['notice']=PRICING_NOTICE
-    return {'status':'ok','fetched_at':time.time(),'pricing':current}
+    result = {'status':'ok','fetched_at':time.time(),'pricing':current}
+    # A refresh tries every source, so "healthy" here means refreshed by this run.
+    # Reading the catalog (pricing-status) stays ok: the last good rates still work.
+    if args.kind == 'prices' and not current['healthy_sources']:
+        result.update(status='error', error='No price source could be refreshed. Last good rates retained.')
+    return result
+
+
+def exit_code(kind, result):
+    """Only the scheduled refresh reports failure by exit code; the bridge reads the JSON status."""
+    return int(kind == 'prices' and result.get('status') != 'ok')
 
 
 if __name__=='__main__':
     stream=sys.stdout
+    args=parse_args()
     try:
         with contextlib.redirect_stdout(sys.stderr):
-            result=main()
+            result=main(args)
     except Exception as exc:
         result={'status':'error','fetched_at':time.time(),'error':'Request failed ('+type(exc).__name__+')', 'warnings':[]}
     try:
         payload = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
     except (ValueError, TypeError, OverflowError):
-        payload = json.dumps({'status': 'error', 'error': 'Invalid response data.'})
+        result = {'status': 'error', 'error': 'Invalid response data.'}
+        payload = json.dumps(result)
     stream.buffer.write(payload.encode('utf-8', errors='backslashreplace') + b'\n')
     stream.flush()
     # Account futures can outlive their provider timeout. A one-shot process owns them,
     # so exit after publishing partial results instead of waiting for an SDK's stuck thread.
-    os._exit(0)
+    os._exit(exit_code(args.kind, result))

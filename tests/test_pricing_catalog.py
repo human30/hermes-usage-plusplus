@@ -662,16 +662,28 @@ class CatalogTests(unittest.TestCase):
         daily = [window(1, 1500, 100), window(2, 100, 1500)]
         weekly = [window(1, days=['saturday', 'sunday']), window(1, 0, 130, week), window(3, 130, 1000, week),
                   window(1, 1000, 0, week)]
+        # Friday night runs into Saturday and Sunday night into Monday.
+        nights = [window(1, 2200, 600), window(2, 600, 2200, week), window(1, 600, 2200, ['saturday', 'sunday'])]
+        weekend = [window(1, 1800, 1800, ['sunday']), window(3, 1800, 0, ['monday']),
+                   window(2, days=['tuesday', 'wednesday', 'thursday', 'friday', 'saturday']), window(2, 0, 1800, ['sunday'])]
         mixed = [window(1, 1500, 100), dict(window(2, 100, 1500), input_cache_read='0')]
         skipped = {'gap': [window(1, 1500, 100), window(2, 100, 1400)], 'overlap': daily + [window(1, 0, 100)],
+                   # As many extra minutes as missing ones: the total is still 24 hours.
+                   'balanced': [window(1, 0, 1200), window(2, 600, 1800)],
+                   'balanced-night': [window(1, 2000, 800), window(2, 600, 1800)],
+                   'twice': [window(1, 0, 1200), window(2, 0, 1200)],
+                   # Friday night overlaps Saturday as much as Monday's early hours are missing.
+                   'balanced-days': [window(1, 1500, 100, week), window(2, 100, 1500, week),
+                                     window(1, days=['saturday', 'sunday'])],
                    'missing-days': weekly[1:], 'bad-clock': [window(1, 1500, 160), window(2, 160, 1500)],
                    'mixed-peak': mixed, 'unknown-day': [window(1, days=['someday'])],
                    'with-tier': daily + [{'min_prompt_tokens': 200000, 'prompt': '0.000009'}]}
         base = dict(prompt='0.000001', completion='0.00001', input_cache_read='0.00000001')
         p.refresh_prices(self.home, sources={'nous': catalog(
-            [model(name='vendor/daily', **base, overrides=daily), model(name='vendor/weekly', **base, overrides=weekly)]
+            [model(name='vendor/daily', **base, overrides=daily), model(name='vendor/weekly', **base, overrides=weekly),
+             model(name='vendor/nights', **base, overrides=nights), model(name='vendor/weekend', **base, overrides=weekend)]
             + [model(name='vendor/' + name, **base, overrides=value) for name, value in skipped.items()])})
-        for name, rate in (('daily', 2), ('weekly', 3)):
+        for name, rate in (('daily', 2), ('weekly', 3), ('nights', 2), ('weekend', 3)):
             entry = p.lookup_price(self.home, 'nous', 'vendor/' + name)
             self.assertEqual((entry.input_cost_per_million, entry.output_cost_per_million), (rate, rate * 10))
             self.assertEqual(entry.cache_read_cost_per_million, Decimal(rate) / 100)
