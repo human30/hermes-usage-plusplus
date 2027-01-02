@@ -26,8 +26,12 @@ SNAPSHOT_SUFFIX = re.compile(r'-(?:(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])|2
 
 
 @functools.lru_cache(maxsize=1024)
-def canonical_model(model):
-    """Collapse aliases, reasoning-effort route names, and dated snapshots onto the model ID."""
+def tariff_model(model):
+    """Collapse aliases and reasoning-effort route names, which share one tariff.
+
+    A snapshot date stays: a dated version can have a price of its own, so the
+    price of the undated model must never stand in for it.
+    """
     if not isinstance(model, str):
         return model
     name = model.replace('\u200b', '').replace('\ufeff', '').strip()
@@ -47,10 +51,15 @@ def canonical_model(model):
             if stripped == name:
                 break
             name = stripped
-    if 'deepseek' in low or 'gpt-' in low or 'claude-' in low:
-        stripped = SNAPSHOT_SUFFIX.sub('', name)
-        if stripped != name:
-            name = stripped
+    return name
+
+
+@functools.lru_cache(maxsize=1024)
+def canonical_model(model):
+    """The model ID for display: also collapses dated snapshots. Never use it to find a price."""
+    name = tariff_model(model)
+    if isinstance(name, str) and any(family in name.lower() for family in ('deepseek', 'gpt-', 'claude-')):
+        name = SNAPSHOT_SUFFIX.sub('', name)
     return name
 
 
@@ -227,14 +236,11 @@ def api_value(row, entry):
 def price_usage(row, lookup, native_lookup=None, reference=reference_price):
     """Price the recorded ID before grouping for display. Never strip a dated tariff."""
     provider, model = row['provider'], row['raw_model']
-    alias = canonical_model(model)
-    if SNAPSHOT_SUFFIX.search(model.strip()):
-        alias = model
     entry = None
     for resolve in (lookup, native_lookup, reference if lookup is not reference else None):
         if resolve is None:
             continue
-        for name in dict.fromkeys((model, alias)):
+        for name in dict.fromkeys((model, tariff_model(model))):
             candidate = resolve(provider, name)
             if candidate is None:
                 continue

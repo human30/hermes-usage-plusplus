@@ -1,11 +1,100 @@
 """Execute installer with scheduler cmdlets mocked; never access real tasks."""
+import json
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# Python imports this at startup, so the real worker runs without any network access.
+OFFLINE = """
+import sys
+sys.path.insert(0, {root!r})
+import pricing_catalog
+good = b'{{"data": [{{"id": "vendor/fresh", "pricing": {{"prompt": "0.000002", "completion": "0.000009"}}}}]}}'
+def fetch(deadline):
+    result = {{name: pricing_catalog._SourceError('timeout') for name in pricing_catalog.SOURCES}}
+    if {healthy}:
+        result['nous'] = good
+    return result
+pricing_catalog._fetch_sources = fetch
+"""
+
+
+class RefreshTests(unittest.TestCase):
+    """A scheduled refresh that refreshed nothing must not look like a success."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name) / 'home'
+        self.source = Path(folder.name) / 'source'
+        self.home.mkdir()
+        self.source.mkdir()
+
+    def offline(self, healthy):
+        (self.source / 'sitecustomize.py').write_text(
+            OFFLINE.format(root=str(ROOT), healthy=healthy), encoding='utf-8')
+        return {**os.environ, 'PYTHONPATH': str(self.source), 'PYTHONDONTWRITEBYTECODE': '1'}
+
+    def worker(self, kind, env):
+        run = subprocess.run([sys.executable, str(ROOT / 'worker.py'), kind, '--home', str(self.home)],
+                             capture_output=True, text=True, encoding='utf-8', timeout=20, env=env)
+        return run.returncode, json.loads(run.stdout)
+
+    def check(self, report, healthy):
+        self.assertEqual(report['status'], 'ok' if healthy else 'error')
+        sources = report['pricing']['sources']
+        self.assertEqual(sources['nous']['status'], 'ok' if healthy else 'error')
+        self.assertEqual(sources['openai']['error'], 'timeout')
+        self.assertEqual(report['pricing']['price_count'], 1)
+
+    def test_worker_fails_only_when_no_source_was_refreshed(self):
+        code, report = self.worker('prices', self.offline(True))
+        self.assertEqual(code, 0)
+        self.check(report, True)
+        env = self.offline(False)
+        code, report = self.worker('prices', env)
+        self.assertEqual(code, 1)
+        self.check(report, False)
+        self.assertIn('Last good rates retained', report['error'])
+        # The page only reads the catalog, where the last good rates still count.
+        code, report = self.worker('pricing-status', env)
+        self.assertEqual((code, report['status'], report['pricing']['price_count']), (0, 'ok', 1))
+
+    def test_worker_reports_an_unwritable_cache_as_a_failure(self):
+        (self.home / 'cache').write_text('not a folder')
+        code, report = self.worker('prices', self.offline(True))
+        self.assertEqual((code, report['status']), (1, 'error'))
+
+    @unittest.skipUnless(shutil.which('powershell.exe'), 'Windows PowerShell required')
+    def test_scheduled_script_keeps_the_report_and_fails_with_the_worker(self):
+        saved = self.home / 'cache' / 'usage-plus' / 'last-scheduled-refresh.json'
+        def run(env):
+            result = subprocess.run(
+                ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+                 str(ROOT / 'scripts' / 'refresh-prices.ps1'), '-Python', sys.executable,
+                 '-HermesHome', str(self.home), '-HermesSource', str(self.source)],
+                capture_output=True, text=True, timeout=60, env=env)
+            return result, json.loads(saved.read_text(encoding='utf-8-sig'))
+        for healthy in (True, False):
+            result, report = run(self.offline(healthy))
+            self.assertEqual(result.returncode, int(not healthy), result.stderr)
+            self.check(report, healthy)
+        # A worker that dies without an answer replaces the old report as well.
+        env = self.offline(False)
+        (self.source / 'sitecustomize.py').write_text('import os; os._exit(7)', encoding='utf-8')
+        before = time.time()
+        result, report = run(env)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(report['status'], 'error')
+        self.assertIn('exit code 7', report['error'])
+        self.assertGreater(report['fetched_at'], before - 5)
+        self.assertEqual(list((self.home / 'cache' / 'scratch').iterdir()), [])
 
 
 @unittest.skipUnless(shutil.which('powershell.exe'), 'Windows PowerShell required')

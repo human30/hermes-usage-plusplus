@@ -7,6 +7,7 @@ import math
 import os
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -33,11 +34,12 @@ _SOURCE_FIELDS = ('status', 'count', 'checked_at', 'stale')
 
 class SnapshotCache:
     def __init__(self):
-        import threading
         self._guard = threading.Lock()
         self._slots = threading.BoundedSemaphore(2)
         self._values = {}
         self._busy = {}
+        # Raised by discard(), so that a read started before it cannot publish after it.
+        self._generations = {}
 
     def _failure(self, key, reason):
         prior = self._values.get(key)
@@ -46,22 +48,30 @@ class SnapshotCache:
         return error_result(reason)
 
     def discard(self, key):
+        """Forget the value and disown any read of it that is still running."""
         with self._guard:
             self._values.pop(key, None)
+            self._generations[key] = self._generations.get(key, 0) + 1
+
+    def generation(self, key):
+        with self._guard:
+            return self._generations.get(key, 0)
 
     def get(self, key, loader, *, ttl=60, queue_timeout=0, retain=True):
         with self._guard:
             cached = self._values.get(key)
             if cached and time.monotonic() - cached[0] < ttl:
                 return cached[1]
-            pending = self._busy.get(key)
+            # A disowned read keeps its place in the backlog, but nobody joins it.
+            generation = self._generations.get(key, 0)
+            pending = self._busy.get((key, generation))
             if pending is None:
                 # A new dashboard can issue one account request and all three
                 # date ranges before the first worker exits. Bound both the
                 # running set and its backlog, including cancelled HTTP calls.
                 if len(self._busy) >= 4:
                     return self._failure(key, 'Another request is running. Try again shortly.')
-                self._busy[key] = shared = Future()
+                self._busy[key, generation] = shared = Future()
         if pending is not None:
             # Concurrent tabs may request the same snapshot before the first load
             # has a cached value. Join that worker without holding the cache lock.
@@ -90,7 +100,7 @@ class SnapshotCache:
             with self._guard:
                 if result.get('status') != 'ok':
                     result = self._failure(key, result.get('error') or 'Request failed')
-                elif retain:
+                elif retain and generation == self._generations.get(key, 0):
                     if len(self._values) >= 32 and key not in self._values:
                         self._values.pop(next(iter(self._values)))
                     self._values[key] = (loaded_at, result)
@@ -98,12 +108,15 @@ class SnapshotCache:
             return result
         finally:
             with self._guard:
-                del self._busy[key]
+                del self._busy[key, generation]
                 if acquired:
                     self._slots.release()
 
 
 CACHE = SnapshotCache()
+# Explicit and background account reads write the same saved file. Checking
+# whether a read is still current and writing its result must be one step.
+_ACCOUNTS_SAVE = threading.Lock()
 
 
 def _pick(row, fields):
@@ -189,6 +202,7 @@ def fetch_snapshot(kind, days=30, *, refresh=False, background=False, saved=Fals
         return read_last(home, kind, days)
     background = kind == 'accounts' and background
     key = (str(home.resolve()), kind, days if kind=='summary' else 0, background)
+    generation = CACHE.generation(key)
     def load():
         env = served_profile_child_env(target_home=home, inherit_credentials=kind == 'accounts')
         env['PYTHONDONTWRITEBYTECODE'] = '1'
@@ -200,18 +214,24 @@ def fetch_snapshot(kind, days=30, *, refresh=False, background=False, saved=Fals
         if background:
             command.append('--background')
         result = run_child(command, timeout=30, env=env, scratch=home/'cache'/'scratch')
-        if result.get('status') == 'ok' and kind != 'pricing-status':
+        if result.get('status') != 'ok':
+            return result
+        if kind == 'accounts':
+            with _ACCOUNTS_SAVE:
+                if not background:
+                    # Neither the next poll nor one that is still running may put
+                    # back quotas older than the ones about to be shown.
+                    CACHE.discard((*key[:-1], True))
+                if not background or generation == CACHE.generation(key):
+                    save_last(home, kind, days, result)
+        elif kind == 'summary':
             save_last(home, kind, days, result)
         return result
     ttl = ACCOUNTS_TTL if background else USAGE_TTL
     # An explicit read can contain a Google allowance tied to a particular login.
     # Coalesce concurrent requests, but never reuse it after the view closes.
-    result = CACHE.get(key, load, ttl=0 if refresh else ttl, queue_timeout=6,
-                       retain=kind != 'accounts' or background)
-    if kind == 'accounts' and not background and result.get('status') == 'ok':
-        # The next poll must not put back quotas older than the ones just shown.
-        CACHE.discard((*key[:-1], True))
-    return result
+    return CACHE.get(key, load, ttl=0 if refresh else ttl, queue_timeout=6,
+                     retain=kind != 'accounts' or background)
 
 
 def error_result(reason):

@@ -278,11 +278,12 @@ def _peak_window(overrides):
 
     The listing's own base rate is whatever window is open at fetch time, so it
     would change from one refresh to the next. As with DeepSeek's own table, the
-    peak window is the stable reference. A schedule that leaves any minute of
-    the week without complete rates is not guessed.
+    peak window is the stable reference. Every minute of the week must belong to
+    exactly one window; a schedule with a gap or an overlap is not guessed.
+    A window that passes midnight belongs to the day it starts on.
     """
-    covered = {day: 0 for day in API_DAYS}
-    windows = []
+    week = len(API_DAYS) * 1440
+    spans, windows = [], []
     for override in overrides:
         if (not API_WINDOW_FIELDS & set(override)
                 or set(override) - (API_WINDOW_FIELDS | set(RATE_FIELDS.values()))
@@ -295,11 +296,19 @@ def _peak_window(overrides):
                 or not isinstance(days, list) or not days or len(set(map(str, days))) != len(days)
                 or set(map(str, days)) - set(API_DAYS)):
             return None
-        minutes = ((end // 100 * 60 + end % 100) - (start // 100 * 60 + start % 100)) % 1440 or 1440
+        opens = start // 100 * 60 + start % 100
+        minutes = ((end // 100 * 60 + end % 100) - opens) % 1440 or 1440
         for day in days:
-            covered[day] += minutes
+            begin = API_DAYS.index(day) * 1440 + opens
+            spans.append((begin, min(begin + minutes, week)))
+            if begin + minutes > week:  # Sunday night continues on Monday.
+                spans.append((0, begin + minutes - week))
         windows.append({key: _rate(override[key]) for key in RATE_FIELDS.values() if key in override})
-    if set(covered.values()) != {1440} or len({frozenset(window) for window in windows}) != 1:
+    spans.sort()
+    # Covered exactly once: each span starts where the previous one ends.
+    if [begin for begin, _ in spans] + [week] != [0] + [end for _, end in spans]:
+        return None
+    if len({frozenset(window) for window in windows}) != 1:
         return None
     peak = {key: max(Decimal(window[key]) for window in windows) for key in windows[0]}
     # One window must hold every peak rate; never combine rates of different windows.

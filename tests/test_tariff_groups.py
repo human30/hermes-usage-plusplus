@@ -38,6 +38,27 @@ class TariffGroups(unittest.TestCase):
             self.assertEqual(result['totals']['fully_priced_models'], int(full))
             self.assertEqual(maintenance.report(self.home, refresh=False)['complete'], full)
 
+    def test_effort_suffix_after_a_snapshot_date_never_takes_the_undated_price(self):
+        name = 'claude-demo-20241022'
+        ids = [name + '-high', name + '-thinking-low']
+        for raw in ids:
+            self.assertEqual(usage_core.canonical_model(raw), 'claude-demo')
+            self.assertEqual(usage_core.tariff_model(raw), name)
+        self.assertEqual(usage_core.tariff_model('google-antigravity/claude-demo-high'), 'claude-demo')
+        write_routes(self.home, [('s', 'nous', '')], [('s', raw, 'nous', 1, '') for raw in ids])
+        undated = model(name='claude-demo', prompt='0.9', completion='0')
+        for dated in (True, False):
+            fixture = [undated] + [model(name=name, prompt='0.1', completion='0')] * dated
+            prices.refresh_prices(self.home, sources={'nous': catalog(fixture)})
+            lookup = prices.PriceSnapshot(self.home).lookup_price
+            row, = usage_core.build_summary(self.home, now=1000010, price_lookup=lookup)['models']
+            report = maintenance.report(self.home, refresh=False)
+            self.assertEqual((row['model'], row['model_variants']), ('claude-demo', ids))
+            self.assertEqual(row['api_value_usd'], 2 if dated else None)
+            self.assertEqual(row['pricing_model'], name if dated else None)
+            self.assertEqual(report['complete'], dated)
+            self.assertEqual(sorted(m['model'] for m in report['missing']), [] if dated else ids)
+
     def test_coverage_needs_a_price_for_every_observed_component(self):
         name = 'vendor/paid'
         write_routes(self.home, [('s', 'nous', '')], [('s', name, 'nous', 1, '')])

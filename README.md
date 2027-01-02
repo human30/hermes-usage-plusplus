@@ -121,7 +121,7 @@ systemctl --user list-timers usage-plus-prices.timer
 journalctl --user -u usage-plus-prices.service -n 20
 ```
 
-`OnCalendar` 매일 1회 + `Persistent=true`(꺼져 있던 동안 놓친 실행 보정) + `RandomizedDelaySec=300`. 실행 사용자 권한만 쓰고 PC를 깨우지 않으며 LLM 호출은 없습니다. 서비스는 `pricing_maintenance.py --all-homes`로 **기본 home과 플러그인이 설치된 모든 profile**을 갱신·검증하고, 각 home에 `cache/usage-plus/coverage.json`(0600)을 남깁니다. 사용 모델 중 단가를 찾지 못한 모델이 하나라도 있으면 종료 코드 1로 실패하므로 `systemctl --user status`/journal에 즉시 드러납니다. 특정 프로필을 점검하려면 위의 수동 명령에 `--home`을 지정하세요. `--no-enable`은 유닛 파일만 설치하고 현재 타이머의 활성 상태는 변경하지 않습니다. 단위 파일은 `scripts/systemd/` 템플릿에서 렌더링되며, 이 플러그인 소유가 아닌 unit은 덮어쓰지 않습니다.
+`OnCalendar` 매일 1회 + `Persistent=true`(꺼져 있던 동안 놓친 실행 보정) + `RandomizedDelaySec=300`. 실행 사용자 권한만 쓰고 PC를 깨우지 않으며 LLM 호출은 없습니다. 서비스는 `pricing_maintenance.py --all-homes`로 **기본 home과 모든 profile 중 플러그인이 설치된 곳**(`plugins/usage-plus` 폴더가 있는 곳)을 갱신·검증하고, 각 home에 `cache/usage-plus/coverage.json`(0600)을 남깁니다. 사용 모델 중 단가를 찾지 못한 모델이 하나라도 있으면 종료 코드 1로 실패하므로 `systemctl --user status`/journal에 즉시 드러납니다. 특정 프로필을 점검하려면 위의 수동 명령에 `--home`을 지정하세요. `--no-enable`은 유닛 파일만 설치하고 현재 타이머의 활성 상태는 변경하지 않습니다. 단위 파일은 `scripts/systemd/` 템플릿에서 렌더링되며, 이 플러그인 소유가 아닌 unit은 덮어쓰지 않습니다.
 
 ## 공식 가격 자동 갱신 (Windows)
 
@@ -133,7 +133,7 @@ Start-ScheduledTask -TaskName Hermes_UsagePlus_Prices
 Get-ScheduledTaskInfo -TaskName Hermes_UsagePlus_Prices
 ```
 
-기본 실행: 매일 **06:15, PC의 로컬 시간**, 사용자 로그인 시. 놓친 실행은 StartWhenAvailable로 처리합니다. 로그인된 사용자 권한으로만 실행하며 PC를 깨우지 않습니다. LLM 호출·추론 비용은 없습니다. 다른 프로필은 별도 `-TaskName`을 지정하세요. Hermes Python 설치 경로가 바뀌면 설치 스크립트를 다시 실행하세요.
+기본 실행: 매일 **06:15, PC의 로컬 시간**, 사용자 로그인 시. 놓친 실행은 StartWhenAvailable로 처리합니다. 로그인된 사용자 권한으로만 실행하며 PC를 깨우지 않습니다. LLM 호출·추론 비용은 없습니다. 다른 프로필은 별도 `-TaskName`을 지정하세요. 가격 출처를 하나도 갱신하지 못하면 작업이 종료 코드 1로 실패하며, 마지막 정상 가격은 유지됩니다. 실행 결과와 출처별 오류는 실패한 경우에도 `cache\usage-plus\last-scheduled-refresh.json`에 남습니다. Hermes Python 설치 경로가 바뀌면 설치 스크립트를 다시 실행하세요.
 
 가격 소스:
 - [Nous 공식 models API](https://inference-api.nousresearch.com/v1/models)
